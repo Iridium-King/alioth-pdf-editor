@@ -42,6 +42,7 @@ body.compact-chrome .app-header { height: var(--chrome-header-height) !important
 body.compact-chrome .app-header { zoom: var(--interface-scale-header, 1); }
 #sidebarContainer { zoom: var(--interface-scale-sidebar, 1); }
 #ribbon-capsule-wrapper { zoom: var(--interface-scale-ribbon, 1); }
+body.sidebar-fullgrid #sidebarContainer { zoom: 1 !important; }
 body.compact-chrome .chrome-search-tools { order: initial !important; gap: 4px !important; margin-left: 2px !important; min-width: 0; }
 body.compact-chrome .chrome-search-tools .dark-toggle-btn,
 body.compact-chrome .header-tabs-wrapper #darkToggle {
@@ -140,7 +141,13 @@ body.compact-chrome:not(.h-layout) .sidebar.narrow #sidebar-panel-tabs .toggle-s
 body.h-layout #sidebar-panel-tabs,
 .sidebar.hidden #sidebar-panel-tabs,
 .sidebar.fullscreen-grid #sidebar-panel-tabs,
-body.reading-mode #sidebar-panel-tabs { display: none; }
+body.reading-mode #sidebar-panel-tabs,
+body.sidebar-fullgrid .app-titlebar,
+body.sidebar-fullgrid #ribbon-capsule-wrapper,
+body.sidebar-fullgrid .toggle-sb,
+body.sidebar-fullgrid .toggle-sb-bookmark,
+.sidebar.fullscreen-grid .toggle-sb,
+.sidebar.fullscreen-grid .sidebar-resizer { display: none !important; }
 body.compact-chrome:not(.h-layout) .toggle-sb {
     left: 100% !important; right: auto !important; width: 8.193px;
     box-sizing: border-box; border-radius: 0 6px 6px 0; border-left: none;

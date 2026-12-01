@@ -4246,28 +4246,60 @@
         /* (sidebarGridFloatBtn ahora vive dentro de sidebar-header-row como sidebar-btn-mini) */
 
         /* ── Modo fullscreen de la sidebar (grid expandido) ── */
-        .sidebar.fullscreen-grid {
+        body.sidebar-fullgrid #sidebarContainer {
+            zoom: 1 !important;
+            overflow: visible !important;
+        }
+        .sidebar.fullscreen-grid,
+        body.sidebar-fullgrid .sidebar.fullscreen-grid {
             position: fixed !important;
-            top: 0; left: 0; right: 0; bottom: 0;
+            inset: 0 !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
             width: 100vw !important;
             height: 100vh !important;
-            z-index: 9000;
+            max-width: none !important;
+            max-height: none !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            border: none !important;
+            zoom: 1 !important;
+            display: flex !important;
+            flex-direction: column !important;
+            overflow: hidden !important;
+            z-index: 9000 !important;
             background: rgba(10, 15, 30, 0.92) !important;
             backdrop-filter: blur(8px);
             -webkit-backdrop-filter: blur(8px);
         }
-        .sidebar.fullscreen-grid .sidebar-scroll-area {
+        .sidebar.fullscreen-grid .sidebar-scroll-area,
+        body.sidebar-fullgrid .sidebar.fullscreen-grid .sidebar-scroll-area {
             display: grid !important;
-            grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-            padding: 60px 24px 24px;
-            gap: 18px;
-            align-items: start;
-            flex-direction: unset;
+            grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)) !important;
+            padding: 60px 24px 24px !important;
+            gap: 18px !important;
+            align-items: start !important;
+            flex-direction: unset !important;
+            overflow-y: auto !important;
+            overflow-x: hidden !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
         }
-        .sidebar.fullscreen-grid .sidebar-header-row {
-            display: none;
+        .sidebar.fullscreen-grid .sidebar-header-row,
+        .sidebar.fullscreen-grid .sidebar-resizer,
+        .sidebar.fullscreen-grid .toggle-sb {
+            display: none !important;
         }
-        .sidebar.fullscreen-grid .thumb-wrap canvas {
+        body.sidebar-fullgrid .sidebar.fullscreen-grid .thumb-wrap {
+            margin: 0 !important;
+            padding: 6px !important;
+        }
+        .sidebar.fullscreen-grid .thumb-wrap canvas,
+        body.sidebar-fullgrid .sidebar.fullscreen-grid .thumb-wrap canvas {
             width: 100% !important;
             height: auto !important;
         }
@@ -4282,6 +4314,8 @@
         }
 
         /* Ocultar elementos en modo fullscreen grid */
+        body.sidebar-fullgrid .app-titlebar,
+        body.sidebar-fullgrid #ribbon-capsule-wrapper,
         body.sidebar-fullgrid #autoscroll-widget,
         body.sidebar-fullgrid #tts-widget,
         body.sidebar-fullgrid #zoom-float-widget,
@@ -4290,24 +4324,42 @@
         body.sidebar-fullgrid #reading-mode-float-widget,
         body.sidebar-fullgrid #ai-panel,
         body.sidebar-fullgrid #ai-floating-btn,
+        body.sidebar-fullgrid #ai-nav-btn-top,
+        body.sidebar-fullgrid #ai-nav-btn-bottom,
+        body.sidebar-fullgrid #index-panel,
         body.sidebar-fullgrid #index-float-btn,
         body.sidebar-fullgrid #ribbonTab,
+        body.sidebar-fullgrid #ribbonContainer,
         body.sidebar-fullgrid .app-header,
-        body.sidebar-fullgrid .tabs-container {
+        body.sidebar-fullgrid .tabs-container,
+        body.sidebar-fullgrid .toggle-sb,
+        body.sidebar-fullgrid .toggle-sb-bookmark,
+        body.sidebar-fullgrid .sidebar-resizer,
+        body.sidebar-fullgrid #index-panel-sidebar,
+        body.sidebar-fullgrid #bookmark-panel,
+        body.sidebar-fullgrid #attach-panel-sidebar,
+        body.sidebar-fullgrid #fields-panel-sidebar,
+        body.sidebar-fullgrid #layers-panel-sidebar {
             display: none !important;
         }
-        /* Ocultar ribbon solo si NO estamos en modo lectura */
-        body.sidebar-fullgrid:not(.reading-mode) #ribbonContainer {
+        body.h-layout.sidebar-fullgrid #main-workspace :is(.toggle-sb, .toggle-sb-bookmark) {
             display: none !important;
         }
         body.sidebar-fullgrid #sidebarGridCloseBtn {
             display: flex;
+            zoom: 1 !important;
+        }
+        body.sidebar-fullgrid #sidebarGridToolbar {
+            zoom: 1 !important;
         }
         body.sidebar-fullgrid #about-btn {
             display: none !important;
         }
-        body.sidebar-fullgrid .thumb-num {
+        body.sidebar-fullgrid .thumb-num,
+        body.sidebar-fullgrid .sidebar.fullscreen-grid .thumb-wrap .thumb-num {
             color: rgba(255,255,255,0.85) !important;
+            font-size: 11px !important;
+            margin-top: 4px !important;
         }
 
         /* ====================================================
