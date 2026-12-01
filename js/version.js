@@ -1,7 +1,14 @@
-const ALIOTH_VERSION = '3.2.53';
+const ALIOTH_VERSION = '3.2.54';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.54',
+        date: '2026-12-01',
+        items: [
+            { type: 'fix', text: '<strong>Vista en cuadrícula de miniaturas:</strong> Ocupa toda la pantalla de forma independiente a la escala configurada en Preferencias → Apariencia (cabecera, barra lateral y cinta), ocultando la barra de título, las pestañas de colapso y los botones flotantes.' }
+        ]
+    },
     {
         version: '3.2.51',
         date: '2026-11-21',
