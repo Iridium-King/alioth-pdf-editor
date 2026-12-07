@@ -1,10 +1,10 @@
 // main.js — Entry point para la aplicación Alioth PDF Editor
-import './version.js?v=3.2.53';
+import './version.js?v=3.2.55';
 import './i18n.js?v=appearance-1';
 import './app.lazy.js?v=3.2.37';
 import './app.ocr.js?v=3.2.44';
 import './app.core.js?v=3.2.53-macos-1';
-import './app.render.js?v=fit-width-2';
+import './app.render.js?v=3.2.55';
 import './app.pdf.js?v=3.2.53-macos-1';
 import './app.annotations.js?v=3.2.43';
 import './app.tools.js?v=image-edit-1';

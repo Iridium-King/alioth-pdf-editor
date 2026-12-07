@@ -30,7 +30,7 @@ jobs:
           "RELEASE/macOS/Alioth PDF Editor.app/Contents/MacOS/AliothPDF" --version
           codesign --verify --deep --strict "RELEASE/macOS/Alioth PDF Editor.app"
       - name: Empaquetar aplicación conservando permisos y enlaces
-        run: ditto -c -k --sequesterRsrc --keepParent "RELEASE/macOS/Alioth PDF Editor.app" "RELEASE/macOS/Alioth-PDF-macOS-3.2.53-${RUNNER_ARCH}.zip"
+        run: ditto -c -k --sequesterRsrc --keepParent "RELEASE/macOS/Alioth PDF Editor.app" "RELEASE/macOS/Alioth-PDF-macOS-3.2.55-${RUNNER_ARCH}.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Alioth-PDF-macOS-${{ runner.arch }}

@@ -1418,6 +1418,28 @@ Object.assign(app, {
                 this.loadPage(pageIndex, panelId);
             },
 
+            _goToPdfDestination: async function (destination, panelId, pData) {
+                const getDocId = () => this.splitView[panelId]?.docId || this.activeDocId;
+                const doc = this.docs.find(d => d.id === getDocId());
+                const sourceId = pData?.sourceId;
+                const pdf = doc?.sources[sourceId]?.doc;
+                if (!pdf) return;
+
+                try {
+                    const dest = typeof destination === 'string' ? await pdf.getDestination(destination) : destination;
+                    if (!Array.isArray(dest) || dest[0] == null) return;
+                    const target = dest[0];
+                    const sourcePageIndex = Number.isInteger(target) ? target : await pdf.getPageIndex(target);
+                    const visibleIndex = this.splitView[panelId]?.pageIndex ?? doc.currentIndex;
+                    if (getDocId() !== doc.id || doc.pages[visibleIndex] !== pData || doc.sources[sourceId]?.doc !== pdf) return;
+
+                    const pageIndex = doc.pages.findIndex(p => p.sourceId === sourceId && p.pageIndex === sourcePageIndex);
+                    if (pageIndex !== -1) this.goToPage(pageIndex, panelId);
+                } catch (error) {
+                    console.warn('Invalid PDF link destination:', error);
+                }
+            },
+
 
             /**
              * Renders the text layer for text selection functionality
@@ -1836,7 +1858,7 @@ Object.assign(app, {
                 const isCurrent = () => elements.canvasContainer?._continuousRenderToken === continuousToken;
                 if (!annotationLayerDiv._externalLinkMenuBound) {
                     annotationLayerDiv.addEventListener('click', e => {
-                        const link = e.target.closest?.('section.linkAnnotation a[href]');
+                        const link = e.target.closest?.('section.linkAnnotation:not([data-internal-link]) a[href]');
                         if (link && this.showExternalLinkMenu(link.href, e)) {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1883,6 +1905,7 @@ Object.assign(app, {
                     // Create link service
                     const linkService = {
                         getDestinationHash: () => '#',
+                        goToDestination: destination => this._goToPdfDestination(destination, panelId, pData),
                         getAnchorUrl: (hash) => hash,
                         setHash: () => { },
                         executeNamedAction: () => { },
@@ -2315,6 +2338,13 @@ Object.assign(app, {
                                 link.href = annotation.url;
                                 link.target = '_blank';
                                 link.rel = 'noopener noreferrer';
+                            } else if (annotation.dest != null) {
+                                section.setAttribute('data-internal-link', '');
+                                link.href = '#';
+                                link.addEventListener('click', event => {
+                                    event.preventDefault();
+                                    this._goToPdfDestination(annotation.dest, panelId, pData);
+                                });
                             }
                             section.appendChild(link);
                         }

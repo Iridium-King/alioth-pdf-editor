@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.53';
+const ALIOTH_VERSION = '3.2.55';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.55',
+        date: '2026-12-07',
+        items: [{ type: 'fix', text: '<strong>Enlaces internos:</strong> Los enlaces del índice abren su página de destino en el mismo PDF.' }]
+    },
     {
         version: '3.2.51',
         date: '2026-11-21',
