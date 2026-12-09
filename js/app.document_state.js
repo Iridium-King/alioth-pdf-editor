@@ -128,7 +128,7 @@ Object.assign(app, {
         const doc = this.getDocumentById(docId);
         if (!doc) throw new Error('DOCUMENT_NOT_FOUND');
         const state = this.ensureDocumentState(doc);
-        state.baselineSnapshot = await this.cloneDocumentSnapshot(snapshot);
+        state.baselineSnapshot = snapshot;
         state.baselineSnapshotId = snapshot.snapshotId;
         return state.baselineSnapshot;
     },

@@ -1,7 +1,15 @@
-const ALIOTH_VERSION = '3.2.55';
+const ALIOTH_VERSION = '3.2.56';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.56',
+        date: '2026-12-09',
+        items: [
+            { type: 'fix', text: '<strong>Estabilidad gráfica:</strong> Las páginas PDF se dibujan en CPU, igual que PDF.js, y ya no provocan caídas de WebView2 (GPU, código 34) con fuentes Type 3 ni otros contenidos complejos.' },
+            { type: 'fix', text: '<strong>Recuperación de arranque WebView2:</strong> Si el perfil compartido ya tiene una instancia activa con distintas opciones gráficas (0x8007139F), la ventana adapta automáticamente su entorno sin entrar en un bucle de error.' }
+        ]
+    },
     {
         version: '3.2.55',
         date: '2026-12-07',

@@ -31,7 +31,8 @@ def license_files(executable):
     used = {module.split(".")[0] for module in modules.toc}
     mapping = metadata.packages_distributions()
     distributions = {name for module in used for name in mapping.get(module, [])}
-    files = {"LICENCIAS_MCP/Python/LICENSE.txt": ROOT / "_python/LICENSE.txt"}
+    python_license = ROOT / ".build-python/LICENSE.txt" if (ROOT / ".build-python/LICENSE.txt").is_file() else ROOT / "_python/LICENSE.txt"
+    files = {"LICENCIAS_MCP/Python/LICENSE.txt": python_license}
     for name in sorted(distributions):
         distribution = metadata.distribution(name)
         for item in distribution.files or []:

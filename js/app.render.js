@@ -7,6 +7,71 @@ const app = window.app;
 
 
 Object.assign(app, {
+            getPdfCanvasContext: async function (page, canvas) {
+                return canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+            },
+            scheduleGraphicsRecovery: function () {
+                clearTimeout(this._graphicsRecoveryTimer);
+                this._graphicsRecoveryTimer = setTimeout(() => {
+                    this.recoverGraphics().catch(error => console.warn('Graphics recovery failed:', error));
+                }, 500);
+            },
+            recoverGraphics: function () {
+                if (this._graphicsRecoveryPromise) return this._graphicsRecoveryPromise;
+                const pending = this._recoverGraphics().finally(() => {
+                    if (this._graphicsRecoveryPromise === pending) this._graphicsRecoveryPromise = null;
+                });
+                this._graphicsRecoveryPromise = pending;
+                return pending;
+            },
+            _recoverGraphics: async function () {
+                this._thumbGeneration = (this._thumbGeneration || 0) + 1;
+                for (const doc of this.docs) this.releaseDocumentThumbnails(doc);
+                document.querySelectorAll('.thumb-wrap').forEach(el => {
+                    el._thumbTask?.cancel();
+                    delete el.dataset.rendered;
+                    el._thumbRetries = 0;
+                });
+                document.querySelectorAll('.bg-page-canvas').forEach(canvas => {
+                    this.releaseBackgroundCanvas(canvas, { keepPixels: true });
+                });
+                const panels = this.splitView.enabled ? ['primary', 'secondary'] : [this.splitView.activePanel];
+                const pendingRenders = panels.map(panelId => {
+                    const container = this.getPanelElements(panelId).canvasContainer;
+                    if (container) container._pageRenderToken = null;
+                    const task = this['renderTask_' + panelId];
+                    task?.cancel();
+                    return task?.promise;
+                });
+                await Promise.allSettled(pendingRenders);
+                for (const doc of this.docs) {
+                    for (const source of Object.values(doc.sources)) this.releasePdfSource(source);
+                }
+                const suppressScroll = this._suppressScrollIntoView;
+                this._suppressScrollIntoView = true;
+                try {
+                    await Promise.all(panels.map(async panelId => {
+                        const elements = this.getPanelElements(panelId);
+                        const panel = this.splitView[panelId];
+                        const doc = this.docs.find(doc => doc.id === (panel?.docId || this.activeDocId));
+                        if (!doc || !elements.mainView || !elements.canvasContainer) return;
+                        const mainView = elements.mainView;
+                        const left = mainView.scrollLeft, top = mainView.scrollTop;
+                        const index = panel?.pageIndex ?? doc.currentIndex;
+                        elements.canvasContainer._pageRenderToken = null;
+                        this['renderTask_' + panelId]?.cancel();
+                        await this.loadPage(index, panelId);
+                        if ((panel?.pageIndex ?? doc.currentIndex) === index &&
+                            (panel?.docId || this.activeDocId) === doc.id) {
+                            mainView.scrollLeft = left;
+                            mainView.scrollTop = top;
+                        }
+                    }));
+                } finally {
+                    this._suppressScrollIntoView = suppressScroll;
+                }
+                this.renderSidebar();
+            },
             loadSourcePdf: function (source) {
                 if (source.doc) return Promise.resolve(source.doc);
                 if (source._pdfLoadingPromise) return source._pdfLoadingPromise;
@@ -1208,6 +1273,11 @@ Object.assign(app, {
                 }
 
                 const pData = doc.pages[idx];
+                const requestToken = Symbol();
+                c._pageRenderToken = requestToken;
+                const isCurrentPage = () => c._pageRenderToken === requestToken &&
+                    (panelState?.docId || this.activeDocId) === doc.id && doc.pages[idx] === pData &&
+                    (panelState?.pageIndex ?? doc.currentIndex) === idx;
 
                 if (this.viewMode === 'continuous') {
                     await this._renderContinuousActivePage(targetPanel, idx);
@@ -1308,6 +1378,7 @@ Object.assign(app, {
                     await this.loadSourcePdf(src);
                     page = await src.doc.getPage(pData.pageIndex + 1);
                 } catch (e) {
+                    if (!isCurrentPage()) return;
                     try {
                         if (!src.buffer) return;
                         this.releasePdfSource(src);
@@ -1318,6 +1389,7 @@ Object.assign(app, {
 
                 // Use panel-specific scale
                 const scale = panelState?.scale || this.currentScale;
+                if (!isCurrentPage()) return;
                 const rot = (page.rotate + pData.rotation) % 360;
                 const vp = page.getViewport({ scale: scale, rotation: rot });
 
@@ -1330,7 +1402,10 @@ Object.assign(app, {
                 const offscreen = document.createElement('canvas');
                 offscreen.width = vp.width;
                 offscreen.height = vp.height;
-                const offCtx = offscreen.getContext('2d', { alpha: false });
+                let offCtx;
+                try { offCtx = await this.getPdfCanvasContext(page, offscreen); }
+                catch (error) { if (isCurrentPage()) console.error('PDF render preparation failed:', error); return; }
+                if (!isCurrentPage()) return;
 
                 // Use panel-specific render task tracking
                 const renderTaskKey = 'renderTask_' + targetPanel;
@@ -1346,14 +1421,19 @@ Object.assign(app, {
                 if (src && src.optionalContentConfigPromise) {
                     renderParams.optionalContentConfigPromise = src.optionalContentConfigPromise;
                 }
-                this[renderTaskKey] = page.render(renderParams);
+                const renderTask = page.render(renderParams);
+                this[renderTaskKey] = renderTask;
 
                 try {
-                    await this[renderTaskKey].promise;
+                    await renderTask.promise;
                 } catch (e) {
                     // Render was cancelled, skip overlays
-                    if (e.name === 'RenderingCancelledException') return;
+                    if (e.name !== 'RenderingCancelledException') console.error('Page render failed:', e);
+                    return;
+                } finally {
+                    if (this[renderTaskKey] === renderTask) this[renderTaskKey] = null;
                 }
+                if (!isCurrentPage() || offCtx.isContextLost?.()) return;
 
                 // Update visible canvas only after render completes — no blank flash
                 cvs.width = vp.width; cvs.height = vp.height;
@@ -2714,7 +2794,8 @@ Object.assign(app, {
 
                 // Reset thumbnail queue on sidebar rebuild
                 this._thumbQueue = [];
-                this._thumbActive = 0;
+                this._thumbGeneration = (this._thumbGeneration || 0) + 1;
+                document.querySelectorAll('.thumb-wrap').forEach(el => el._thumbTask?.cancel());
 
                 // Destruir observer anterior para que los nuevos elementos reciban el target correcto
                 if (this._sidebarObserver) {
@@ -2728,19 +2809,21 @@ Object.assign(app, {
                 // Invalidar caché de miniaturas cuando el modo de layout cambió
                 const _currentMode = isH ? 'h' : 'v';
                 if (this._lastSidebarMode && this._lastSidebarMode !== _currentMode) {
-                    doc.pages.forEach(p => { p._thumbCache = null; p._thumbCacheObjects = undefined; });
+                    this.releaseDocumentThumbnails(doc);
                 }
                 this._lastSidebarMode = _currentMode;
 
                 // Crear nuevo IntersectionObserver (el anterior fue destruido arriba)
                 this._sidebarObserver = new IntersectionObserver((entries) => {
                     entries.forEach(entry => {
+                        entry.target._thumbVisible = entry.isIntersecting;
                         if (entry.isIntersecting) {
                             const el = entry.target;
                             if (!el.dataset.rendered) {
-                                el.dataset.rendered = "true";
                                 this._enqueueThumbnail(el);
                             }
+                        } else {
+                            entry.target._thumbTask?.cancel();
                         }
                     });
                 }, { root: l, rootMargin: '200px' });
@@ -3069,10 +3152,14 @@ Object.assign(app, {
                 const doc = this.getDoc();
                 if (!doc || !doc.pages || !doc.pages[pageIndex]) return;
                 const page = doc.pages[pageIndex];
-                page._thumbCache = null;
-                page._thumbCacheObjects = undefined;
+                this.releasePageThumbnail(page);
                 const el = document.getElementById('thumb-' + pageIndex);
-                if (el) this.renderThumbnail(el);
+                if (el) {
+                    delete el.dataset.rendered;
+                    el._thumbRevision = (el._thumbRevision || 0) + 1;
+                    el._thumbTask?.cancel();
+                    Promise.resolve(el._thumbPromise).catch(() => {}).then(() => this._enqueueThumbnail(el));
+                }
             },
 
             /**
@@ -3082,14 +3169,35 @@ Object.assign(app, {
             _thumbActive: 0,
             _thumbMaxConcurrent: 3,
             _enqueueThumbnail: function (el) {
+                if (!el.isConnected || el._thumbQueued || el._thumbPromise) return;
+                el._thumbQueued = true;
                 this._thumbQueue.push(el);
                 this._runThumbQueue();
             },
             _runThumbQueue: function () {
                 while (this._thumbActive < this._thumbMaxConcurrent && this._thumbQueue.length > 0) {
                     const el = this._thumbQueue.shift();
+                    el._thumbQueued = false;
+                    if (!el.isConnected || el._thumbVisible === false || el.dataset.rendered) continue;
                     this._thumbActive++;
-                    Promise.resolve(this.renderThumbnail(el)).finally(() => {
+                    this.renderThumbnail(el).then(() => {
+                        if (el.isConnected) el.dataset.rendered = 'true';
+                        el._thumbRetries = 0;
+                    }).catch(error => {
+                        delete el.dataset.rendered;
+                        if (error.name === 'RenderingCancelledException') {
+                            if (el.isConnected && el._thumbVisible && (el._thumbRetries || 0) < 2) {
+                                el._thumbRetries = (el._thumbRetries || 0) + 1;
+                                setTimeout(() => this._enqueueThumbnail(el), 500);
+                            }
+                            return;
+                        }
+                        console.warn('Thumbnail render failed:', error);
+                        if (el.isConnected && (el._thumbRetries || 0) < 2) {
+                            el._thumbRetries = (el._thumbRetries || 0) + 1;
+                            setTimeout(() => this._enqueueThumbnail(el), 500 * el._thumbRetries);
+                        }
+                    }).finally(() => {
                         this._thumbActive--;
                         this._runThumbQueue();
                     });
@@ -3100,12 +3208,35 @@ Object.assign(app, {
              * Renders a single thumbnail on demand (Lazy Loading)
              */
             renderThumbnail: function (d) {
+                if (d._thumbPromise) return d._thumbPromise;
+                const pending = this._drawThumbnail(d).finally(() => {
+                    if (d._thumbPromise === pending) {
+                        d._thumbTask = null;
+                        d._thumbPromise = null;
+                    }
+                });
+                d._thumbPromise = pending;
+                return pending;
+            },
+            _drawThumbnail: async function (d) {
                 const i = parseInt(d.dataset.index);
                 const doc = this.getDoc();
                 if (!doc || !doc.pages[i]) return;
                 const p = doc.pages[i];
                 const cvs = d.querySelector('canvas');
                 if (!cvs) return;
+                const generation = this._thumbGeneration;
+                const revision = d._thumbRevision;
+                let pdfContext;
+                const isCurrent = () => d.isConnected && this.getDoc() === doc &&
+                    doc.pages[i] === p && this._thumbGeneration === generation && d._thumbRevision === revision;
+                const checkCurrent = () => {
+                    if (!isCurrent() || pdfContext?.isContextLost?.()) {
+                        const error = new Error('Thumbnail render superseded');
+                        error.name = 'RenderingCancelledException';
+                        throw error;
+                    }
+                };
 
                 // NUEVO: Manejar páginas con canvas pre-generado
                 if (p.canvas) {
@@ -3162,7 +3293,11 @@ Object.assign(app, {
                         ctx.restore();
                     });
                     // Save bitmap cache
-                    createImageBitmap(cvs).then(bmp => this.cacheThumbnail(p, bmp, p.objects.length, doc)).catch(() => {});
+                    await createImageBitmap(cvs).then(bmp => {
+                        if (isCurrent() && !cvs.getContext('2d', { alpha: false }).isContextLost?.()) this.cacheThumbnail(p, bmp, p.objects.length, doc);
+                        else bmp.close();
+                    }).catch(() => {});
+                    checkCurrent();
                     }
                     return;
                 }
@@ -3198,117 +3333,125 @@ Object.assign(app, {
                         ctx0.drawImage(p._thumbCache, 0, 0);
                         return;
                     }
-                    const promise = this.loadSourcePdf(s).then(d => d.getPage(p.pageIndex + 1));
-                    promise.then(pg => {
-                        const standardVp = pg.getViewport({ scale: 1 });
-                        if (!standardVp.width || !standardVp.height || isNaN(standardVp.width)) return; // guard
-                        const rot = (pg.rotate + p.rotation) % 360;
-                        const isRotated = rot === 90 || rot === 270;
-                        const actualWidth = isRotated ? standardVp.height : standardVp.width;
-                        const actualHeight = isRotated ? standardVp.width : standardVp.height;
+                    await this.loadSourcePdf(s);
+                    checkCurrent();
+                    const pg = await s.doc.getPage(p.pageIndex + 1);
+                    checkCurrent();
+                    pdfContext = await this.getPdfCanvasContext(pg, cvs);
+                    checkCurrent();
+                    const standardVp = pg.getViewport({ scale: 1 });
+                    if (!standardVp.width || !standardVp.height || isNaN(standardVp.width)) return; // guard
+                    const rot = (pg.rotate + p.rotation) % 360;
+                    const isRotated = rot === 90 || rot === 270;
+                    const actualWidth = isRotated ? standardVp.height : standardVp.width;
+                    const actualHeight = isRotated ? standardVp.width : standardVp.height;
 
-                        let thumbScale = 1.0;
-                        if (this._thumbTargetHeight) {
-                            thumbScale = this._thumbTargetHeight / actualHeight;
-                        } else {
-                            const tW = this._thumbTargetWidth || 100;
-                            thumbScale = tW / actualWidth;
-                        }
-                        if (!thumbScale || isNaN(thumbScale) || thumbScale <= 0) return; // guard
-                        const vp = pg.getViewport({ scale: thumbScale, rotation: rot });
-                        if (!vp.width || !vp.height || isNaN(vp.width)) return; // guard
-                        cvs.width = vp.width; cvs.height = vp.height;
-                        const ctx = cvs.getContext('2d', { alpha: false });
-                        ctx.fillStyle = '#ffffff';
-                        const thumbRenderParams = { canvasContext: ctx, viewport: vp };
-                        if (s && s.optionalContentConfigPromise) {
-                            thumbRenderParams.optionalContentConfigPromise = s.optionalContentConfigPromise;
-                        }
-                        const renderTask = pg.render(thumbRenderParams);
-                        renderTask.promise.then(() => {
-                            if (p.flipH || p.flipV) {
-                                const tempCvs = document.createElement('canvas');
-                                tempCvs.width = cvs.width;
-                                tempCvs.height = cvs.height;
-                                const tempCtx = tempCvs.getContext('2d', { alpha: false });
-                                tempCtx.drawImage(cvs, 0, 0);
+                    let thumbScale = 1.0;
+                    if (this._thumbTargetHeight) {
+                        thumbScale = this._thumbTargetHeight / actualHeight;
+                    } else {
+                        const tW = this._thumbTargetWidth || 100;
+                        thumbScale = tW / actualWidth;
+                    }
+                    if (!thumbScale || isNaN(thumbScale) || thumbScale <= 0) return; // guard
+                    const vp = pg.getViewport({ scale: thumbScale, rotation: rot });
+                    if (!vp.width || !vp.height || isNaN(vp.width)) return; // guard
+                    cvs.width = vp.width; cvs.height = vp.height;
+                    const ctx = pdfContext;
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, cvs.width, cvs.height);
+                    const thumbRenderParams = { canvasContext: ctx, viewport: vp };
+                    if (s && s.optionalContentConfigPromise) {
+                        thumbRenderParams.optionalContentConfigPromise = s.optionalContentConfigPromise;
+                    }
+                    const renderTask = pg.render(thumbRenderParams);
+                    d._thumbTask = renderTask;
+                    await renderTask.promise;
+                    checkCurrent();
+                    if (p.flipH || p.flipV) {
+                        const tempCvs = document.createElement('canvas');
+                        tempCvs.width = cvs.width;
+                        tempCvs.height = cvs.height;
+                        const tempCtx = tempCvs.getContext('2d', { alpha: false });
+                        tempCtx.drawImage(cvs, 0, 0);
 
-                                ctx.save();
-                                ctx.translate(cvs.width / 2, cvs.height / 2);
-                                ctx.scale(p.flipH ? -1 : 1, p.flipV ? -1 : 1);
-                                ctx.drawImage(tempCvs, -cvs.width / 2, -cvs.height / 2);
-                                ctx.restore();
+                        ctx.save();
+                        ctx.translate(cvs.width / 2, cvs.height / 2);
+                        ctx.scale(p.flipH ? -1 : 1, p.flipV ? -1 : 1);
+                        ctx.drawImage(tempCvs, -cvs.width / 2, -cvs.height / 2);
+                        ctx.restore();
+                    }
+                    p.objects.forEach(obj => {
+                        ctx.save();
+                        let x = obj.x * thumbScale; let y = obj.y * thumbScale;
+                        let w = obj.width * thumbScale; let h = obj.height * thumbScale;
+                        let cx = x + w / 2; let cy = y + h / 2;
+                        if (obj.rotation) {
+                            ctx.translate(cx, cy); ctx.rotate(obj.rotation * Math.PI / 180); ctx.translate(-cx, -cy);
+                        }
+                        if (obj.type === 'text') {
+                            const fontInfo = this.fontRegistry.fonts[obj.font];
+                            const family = fontInfo ? fontInfo.family : obj.font;
+                            const weight = obj.bold ? 'bold' : (fontInfo?.weight || 'normal');
+                            const style = obj.italic ? 'italic' : (fontInfo?.style || 'normal');
+                            ctx.font = `${style} ${weight} ${obj.size * thumbScale}px "${family}", Arial, sans-serif`;
+                            ctx.fillStyle = obj.color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                            ctx.fillText(obj.text, cx, cy);
+                        } else if (obj.type === 'shape') {
+                            ctx.fillStyle = obj.noFill ? 'transparent' : obj.fill;
+                            ctx.strokeStyle = obj.noBorder ? 'transparent' : obj.stroke;
+                            ctx.lineWidth = (obj.strokeWidth || 1) * thumbScale;
+                            if (obj.shapeType === 'rect' || obj.shapeType === 'round_rect') {
+                                if (!obj.noFill) ctx.fillRect(x, y, w, h);
+                                if (!obj.noBorder) ctx.strokeRect(x, y, w, h);
+                            } else if (obj.shapeType === 'circle') {
+                                ctx.beginPath(); ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, 2 * Math.PI);
+                                if (!obj.noFill) ctx.fill(); if (!obj.noBorder) ctx.stroke();
+                            } else {
+                                ctx.beginPath(); ctx.rect(x, y, w, h);
+                                if (!obj.noFill) ctx.fill(); if (!obj.noBorder) ctx.stroke();
                             }
-                            p.objects.forEach(obj => {
-                                ctx.save();
-                                let x = obj.x * thumbScale; let y = obj.y * thumbScale;
-                                let w = obj.width * thumbScale; let h = obj.height * thumbScale;
-                                let cx = x + w / 2; let cy = y + h / 2;
-                                if (obj.rotation) {
-                                    ctx.translate(cx, cy); ctx.rotate(obj.rotation * Math.PI / 180); ctx.translate(-cx, -cy);
-                                }
-                                if (obj.type === 'text') {
-                                    const fontInfo = this.fontRegistry.fonts[obj.font];
-                                    const family = fontInfo ? fontInfo.family : obj.font;
-                                    const weight = obj.bold ? 'bold' : (fontInfo?.weight || 'normal');
-                                    const style = obj.italic ? 'italic' : (fontInfo?.style || 'normal');
-                                    ctx.font = `${style} ${weight} ${obj.size * thumbScale}px "${family}", Arial, sans-serif`;
-                                    ctx.fillStyle = obj.color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-                                    ctx.fillText(obj.text, cx, cy);
-                                } else if (obj.type === 'shape') {
-                                    ctx.fillStyle = obj.noFill ? 'transparent' : obj.fill;
-                                    ctx.strokeStyle = obj.noBorder ? 'transparent' : obj.stroke;
-                                    ctx.lineWidth = (obj.strokeWidth || 1) * thumbScale;
-                                    if (obj.shapeType === 'rect' || obj.shapeType === 'round_rect') {
-                                        if (!obj.noFill) ctx.fillRect(x, y, w, h);
-                                        if (!obj.noBorder) ctx.strokeRect(x, y, w, h);
-                                    } else if (obj.shapeType === 'circle') {
-                                        ctx.beginPath(); ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, 2 * Math.PI);
-                                        if (!obj.noFill) ctx.fill(); if (!obj.noBorder) ctx.stroke();
-                                    } else {
-                                        ctx.beginPath(); ctx.rect(x, y, w, h);
-                                        if (!obj.noFill) ctx.fill(); if (!obj.noBorder) ctx.stroke();
-                                    }
-                                } else if (obj.type === 'form-field') {
-                                    const _thumbBg = obj.noBg ? 'transparent' : (obj.backgroundColor || '#f5f5f5');
-                                    ctx.fillStyle = _thumbBg;
-                                    ctx.strokeStyle = obj.borderColor || '#999999';
-                                    ctx.lineWidth = Math.max(1, (obj.borderWidth || 1) * thumbScale);
+                        } else if (obj.type === 'form-field') {
+                            const _thumbBg = obj.noBg ? 'transparent' : (obj.backgroundColor || '#f5f5f5');
+                            ctx.fillStyle = _thumbBg;
+                            ctx.strokeStyle = obj.borderColor || '#999999';
+                            ctx.lineWidth = Math.max(1, (obj.borderWidth || 1) * thumbScale);
 
-                                    if (_thumbBg !== 'transparent') ctx.fillRect(x, y, w, h);
-                                    if (obj.borderStyle !== 'none') {
-                                        ctx.strokeRect(x, y, w, h);
-                                    }
+                            if (_thumbBg !== 'transparent') ctx.fillRect(x, y, w, h);
+                            if (obj.borderStyle !== 'none') {
+                                ctx.strokeRect(x, y, w, h);
+                            }
 
-                                    if (obj.fieldType === 'calendar' && obj.calendarState) {
-                                        const cs = obj.calendarState;
-                                        const headerH = h * 0.15;
-                                        ctx.fillStyle = cs.headerColor || '#e0e0e0';
-                                        ctx.fillRect(x, y, w, headerH);
+                            if (obj.fieldType === 'calendar' && obj.calendarState) {
+                                const cs = obj.calendarState;
+                                const headerH = h * 0.15;
+                                ctx.fillStyle = cs.headerColor || '#e0e0e0';
+                                ctx.fillRect(x, y, w, headerH);
 
-                                        ctx.strokeStyle = '#ddd';
-                                        ctx.lineWidth = 0.5;
-                                        const cellW = w / 7;
-                                        const cellH = (h - headerH) / 6;
-                                        for (let row = 0; row < 6; row++) {
-                                            for (let col = 0; col < 7; col++) {
-                                                ctx.strokeRect(x + col * cellW, y + headerH + row * cellH, cellW, cellH);
-                                            }
-                                        }
+                                ctx.strokeStyle = '#ddd';
+                                ctx.lineWidth = 0.5;
+                                const cellW = w / 7;
+                                const cellH = (h - headerH) / 6;
+                                for (let row = 0; row < 6; row++) {
+                                    for (let col = 0; col < 7; col++) {
+                                        ctx.strokeRect(x + col * cellW, y + headerH + row * cellH, cellW, cellH);
                                     }
                                 }
-                                ctx.restore();
-                            });
-                            // Save bitmap cache
-                            createImageBitmap(cvs).then(bmp => this.cacheThumbnail(p, bmp, p.objects.length, doc)).catch(() => {});
-                        });
-                    }).catch(e => console.error(e));
+                            }
+                        }
+                        ctx.restore();
+                    });
+                    // Save bitmap cache
+                    await createImageBitmap(cvs).then(bmp => {
+                        if (isCurrent() && !cvs.getContext('2d', { alpha: false }).isContextLost?.()) this.cacheThumbnail(p, bmp, p.objects.length, doc);
+                        else bmp.close();
+                    }).catch(() => {});
+                    checkCurrent();
                 }
             },
             sidebarAction: function (action, targetId) {
                 document.getElementById('sidebar-context-menu').style.display = 'none';
                 const sourceDoc = this.getDoc(); if (!sourceDoc) return;
-                this.saveState();
 
                 let targets = [];
                 if (this.multiSelection.size > 0) {
@@ -3316,8 +3459,43 @@ Object.assign(app, {
                 } else if (this.sidebarCtxIndex !== null) {
                     targets = [this.sidebarCtxIndex];
                 }
-                if (targets.length === 0) return;
+                if (action === 'move_to_start' || action === 'move_to_end') {
+                    const pages = sourceDoc.pages;
+                    const indices = targets.filter(i => Number.isInteger(i) && i >= 0 && i < pages.length);
+                    const start = action === 'move_to_start' ? 0 : pages.length - indices.length;
+                    if (indices.every((index, offset) => index === start + offset)) return;
 
+                    const selected = new Set(indices);
+                    const moved = indices.map(i => pages[i]);
+                    const remaining = pages.filter((_, i) => !selected.has(i));
+                    const reordered = start === 0 ? moved.concat(remaining) : remaining.concat(moved);
+                    const focus = selected.has(this.sidebarCtxIndex) ? this.sidebarCtxIndex : this.lastClickIndex;
+                    const newFocus = start + Math.max(0, indices.indexOf(focus));
+
+                    this.saveState(sourceDoc.id, { skipDuplicate: true });
+                    sourceDoc.pages = reordered;
+                    this.multiSelection.clear();
+                    indices.forEach((_, offset) => this.multiSelection.add(start + offset));
+                    this.lastClickIndex = this.sidebarCtxIndex = newFocus;
+                    this.saveState(sourceDoc.id);
+
+                    const active = this.splitView.activePanel;
+                    const other = active === 'primary' ? 'secondary' : 'primary';
+                    const otherPanel = this.splitView[other];
+                    if (otherPanel?.docId === sourceDoc.id) {
+                        otherPanel.pageIndex = Math.max(0, reordered.indexOf(pages[otherPanel.pageIndex]));
+                        if (this.splitView.mode !== 'single') this.renderPanelContent(other);
+                    }
+                    sourceDoc.currentIndex = newFocus;
+                    this.splitView[active].pageIndex = newFocus;
+                    this.renderPanelContent(active);
+                    this.renderSidebar();
+                    this.updateSidebarSelection(newFocus);
+                    return;
+                }
+
+                this.saveState();
+                if (targets.length === 0) return;
                 if (action === 'add_selection') {
                     if (this.sidebarCtxIndex !== null) {
                         this.multiSelection.add(this.sidebarCtxIndex);
@@ -5706,7 +5884,7 @@ Object.assign(app, {
                         container.appendChild(wrapper);
 
                         // Render page
-                        const ctx = cvs.getContext('2d');
+                        const ctx = await this.getPdfCanvasContext(page, cvs);
                         await page.render({ canvasContext: ctx, viewport: vp }).promise;
 
                         // Update info after each page
@@ -6280,8 +6458,10 @@ Object.assign(app, {
                             vp = page.getViewport({ scale, rotation: rot });
                             buffer.width = vp.width;
                             buffer.height = vp.height;
+                            const pdfContext = await this.getPdfCanvasContext(page, buffer);
+                            if (!isCurrent()) return;
                             const taskParams = {
-                                canvasContext: buffer.getContext('2d', { alpha: false }),
+                                canvasContext: pdfContext,
                                 viewport: vp,
                                 annotationMode: pdfjsLib.AnnotationMode.ENABLE_FORMS
                             };
@@ -6291,6 +6471,10 @@ Object.assign(app, {
                             const task = page.render(taskParams);
                             canvas._activeRenderTask = task;
                             await task.promise;
+                            if (buffer.getContext('2d', { alpha: false }).isContextLost?.()) {
+                                this.scheduleGraphicsRecovery();
+                                return;
+                            }
                         }
                         if (!isCurrent()) return;
                         canvas.width = buffer.width;
@@ -6324,4 +6508,16 @@ Object.assign(app, {
                 return promise;
             },
 
+});
+
+if (typeof document.addEventListener === 'function') {
+    document.addEventListener('contextlost', event => {
+        if (event.target?.tagName === 'CANVAS') app.scheduleGraphicsRecovery();
+    }, true);
+    document.addEventListener('contextrestored', event => {
+        if (event.target?.tagName === 'CANVAS') app.scheduleGraphicsRecovery();
+    }, true);
+}
+window.chrome?.webview?.addEventListener('message', event => {
+    if (event.data?.channel === 'alioth-gpu-recovery') app.scheduleGraphicsRecovery();
 });

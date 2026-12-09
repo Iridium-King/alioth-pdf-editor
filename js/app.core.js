@@ -1769,11 +1769,6 @@ _result
                 this.initLucideIcons(); // Lucide icons
                 this.setupObjectContextMenu(); // Setup context menu for objects
 
-                // Renderizar documentos en la pantalla principal si no está bloqueado
-                if (!this.isLocked) {
-                    this.renderHomeDocuments();
-                }
-
                 void openStartupFile();
                 console.log("Alioth PDF Editor Iniciado (Con Auto-Guardado + Interact.js)");
                 console.log(`📦 VERSION: ${ALIOTH_VERSION}`);

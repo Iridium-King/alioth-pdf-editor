@@ -54,6 +54,7 @@ internal static class Program
             Context = new HostContext();
             Context.Open(requested.PathAndQuery, true);
             Application.Run(Context);
+            ReleaseProfileModeLease();
             return 0;
         }
         catch (WebView2RuntimeNotFoundException error) { LogError("runtime-missing", error); return 78; }
@@ -146,20 +147,105 @@ internal static class Program
         }
     }
 
-    internal static async Task<CoreWebView2Environment> CreateEnvironment()
+    internal static string BuildBrowserArguments(bool softwareRendering, bool disableAcceleratedCanvas = true)
     {
-        string arguments = SoftwareRendering ? "--disable-gpu" : "";
+        var parts = new List<string>();
+        if (disableAcceleratedCanvas) parts.Add("--disable-accelerated-2d-canvas");
+        if (softwareRendering) parts.Add("--disable-gpu");
 #if QA
-        arguments += " --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows";
+        parts.Add("--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows");
 #endif
+        return String.Join(" ", parts);
+    }
+
+    private static EventHandler<CoreWebView2BrowserProcessExitedEventArgs> environmentExitedHandler;
+    private static FileStream profileModeLease;
+
+    private static string ProfileModeLeasePath(bool softwareRendering)
+    {
+        return Path.Combine(Profile, softwareRendering ? "software-mode.lease" : "gpu-mode.lease");
+    }
+
+    internal static void ReleaseProfileModeLease()
+    {
+        var current = profileModeLease;
+        profileModeLease = null;
+        if (current != null)
+        {
+            try { current.Dispose(); } catch { }
+        }
+    }
+
+    internal static bool IsProfileModeActive(bool softwareRendering)
+    {
+        if (String.IsNullOrEmpty(Profile)) return false;
+        string path = ProfileModeLeasePath(softwareRendering);
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                return false;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (IOException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
+    }
+
+    internal static void HoldProfileModeLease(bool softwareRendering)
+    {
+        if (String.IsNullOrEmpty(Profile)) return;
+        ReleaseProfileModeLease();
+        try
+        {
+            Directory.CreateDirectory(Profile);
+            profileModeLease = new FileStream(
+                ProfileModeLeasePath(softwareRendering),
+                FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read);
+        }
+        catch { }
+    }
+
+    internal static void SyncProfileRenderingMode()
+    {
+        if (IsProfileModeActive(!SoftwareRendering) && !IsProfileModeActive(SoftwareRendering))
+        {
+            Log("environment-options-conflict", "software=" + SoftwareRendering + ";source=profile-lease");
+            SoftwareRendering = !SoftwareRendering;
+            Log("environment-options-adapted", "software=" + SoftwareRendering + ";source=profile-lease");
+        }
+        HoldProfileModeLease(SoftwareRendering);
+    }
+
+    internal static void DetachEnvironment(ref CoreWebView2Environment target)
+    {
+        var previous = target;
+        target = null;
+        if (previous != null && environmentExitedHandler != null)
+        {
+            try { previous.BrowserProcessExited -= environmentExitedHandler; } catch { }
+        }
+    }
+
+    internal static async Task<CoreWebView2Environment> CreateEnvironment(string arguments = null)
+    {
+        if (arguments == null)
+        {
+            SyncProfileRenderingMode();
+            arguments = BuildBrowserArguments(SoftwareRendering);
+        }
         var options = arguments.Length == 0 ? null : new CoreWebView2EnvironmentOptions(arguments.Trim());
-        var environment = await CoreWebView2Environment.CreateAsync(null, Profile, options);
-        environment.BrowserProcessExited += delegate(object sender, CoreWebView2BrowserProcessExitedEventArgs e) {
-            Log("browser-exited", e.BrowserProcessExitKind.ToString());
-            if (e.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Failed && Context != null)
-                Context.BrowserFailed(environment);
-        };
-        return environment;
+        var created = await CoreWebView2Environment.CreateAsync(null, Profile, options);
+        if (environmentExitedHandler == null)
+        {
+            environmentExitedHandler = delegate(object sender, CoreWebView2BrowserProcessExitedEventArgs e) {
+                Log("browser-exited", e.BrowserProcessExitKind.ToString());
+                if (e.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Failed && Context != null)
+                    Context.BrowserFailed(sender as CoreWebView2Environment);
+            };
+        }
+        created.BrowserProcessExited += environmentExitedHandler;
+        return created;
     }
 
     internal static void LogError(string name, Exception error)
@@ -219,6 +305,7 @@ internal sealed class HostContext : ApplicationContext
 
 internal sealed partial class HostWindow : Form
 {
+    private const int ErrorInvalidState = unchecked((int)0x8007139F);
     private WebView2 view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(29, 30, 37) };
     private readonly string target;
     private readonly bool primary;
@@ -368,21 +455,102 @@ internal sealed partial class HostWindow : Form
         await Program.Ready();
     }
 
+    private WebView2 ReplaceView(WebView2 previous, bool enabled)
+    {
+        var next = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(29, 30, 37), Enabled = enabled };
+        view = next;
+        Controls.Add(next);
+        if (recoveryBar != null) recoveryBar.BringToFront();
+        previous.Dispose();
+        return next;
+    }
+
+    private void ReleaseCachedEnvironment()
+    {
+        Program.DetachEnvironment(ref environment);
+        Program.DetachEnvironment(ref Program.Environment);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    private async Task<WebView2> EnsureCompatibleController(Func<bool> pending, Func<WebView2> replaceInitializingView)
+    {
+        bool desiredSoftware = Program.SoftwareRendering;
+        var candidates = new[] {
+            new { Software = desiredSoftware, CanvasFlag = true, DelayMs = 250 },
+            new { Software = !desiredSoftware, CanvasFlag = true, DelayMs = 0 },
+            new { Software = false, CanvasFlag = false, DelayMs = 0 },
+            new { Software = true, CanvasFlag = false, DelayMs = 0 }
+        };
+        Exception lastConflict = null;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            var candidate = candidates[i];
+            if (candidate.DelayMs > 0) await Task.Delay(candidate.DelayMs);
+            if (!pending()) return null;
+            var candidateView = replaceInitializingView();
+            ReleaseCachedEnvironment();
+            CoreWebView2Environment candidateEnv = null;
+            string stage = "create-env";
+            try
+            {
+                candidateEnv = await Program.CreateEnvironment(
+                    Program.BuildBrowserArguments(candidate.Software, candidate.CanvasFlag));
+                if (!pending()) { Program.DetachEnvironment(ref candidateEnv); return null; }
+                stage = "ensure-controller";
+                await candidateView.EnsureCoreWebView2Async(candidateEnv);
+                Program.HoldProfileModeLease(candidate.Software);
+                Program.SoftwareRendering = candidate.Software;
+                environment = Program.Environment = candidateEnv;
+                Program.Log("environment-options-adapted",
+                    "software=" + candidate.Software + ";canvasFlag=" + candidate.CanvasFlag);
+                return candidateView;
+            }
+            catch (COMException error) when (error.HResult == ErrorInvalidState)
+            {
+                Program.DetachEnvironment(ref candidateEnv);
+                Program.Log("environment-candidate-rejected",
+                    "index=" + i + ";stage=" + stage + ";software=" + candidate.Software + ";canvasFlag=" + candidate.CanvasFlag);
+                lastConflict = error;
+            }
+        }
+        throw lastConflict;
+    }
+
     private async Task<bool> Initialize(bool recreateEnvironment = false, bool recovery = false)
     {
         var initializingView = view;
         var deadline = startupDeadline;
         Func<bool> pending = () => !IsDisposed && view == initializingView &&
             (deadline == null || !deadline.Task.IsCompleted);
+        Func<WebView2> replaceInitializingView = () => {
+            initializingView = ReplaceView(initializingView, initializingView.Enabled);
+            return initializingView;
+        };
         try
         {
-            var nextEnvironment = Program.Environment;
-            if (recreateEnvironment || Program.Environment == null)
-                nextEnvironment = await Program.CreateEnvironment();
-            if (!pending()) return true;
-            environment = Program.Environment = nextEnvironment;
-            if (startupStage != null) startupStage = "controller";
-            await initializingView.EnsureCoreWebView2Async(environment);
+            CoreWebView2Environment nextEnvironment = null;
+            try
+            {
+                nextEnvironment = Program.Environment;
+                if (recreateEnvironment || Program.Environment == null)
+                    nextEnvironment = await Program.CreateEnvironment();
+                if (!pending()) return true;
+                environment = Program.Environment = nextEnvironment;
+                if (startupStage != null) startupStage = "controller";
+                await initializingView.EnsureCoreWebView2Async(environment);
+            }
+            catch (COMException conflict) when (conflict.HResult == ErrorInvalidState)
+            {
+                // Another WebView2 controller is active (or finishing shutdown) on the shared
+                // profile with different browser arguments. Adapt on a fresh WebView2 control
+                // instead of trapping the window in a repeated initialize-failed prompt loop.
+                Program.DetachEnvironment(ref nextEnvironment);
+                Program.Log("environment-options-conflict", "software=" + Program.SoftwareRendering);
+                initializingView = await EnsureCompatibleController(pending, replaceInitializingView);
+                if (initializingView == null) return true;
+            }
             if (!pending()) return true;
             var core = initializingView.CoreWebView2;
             if (startupStage != null) startupStage = "native-bridge";
@@ -440,6 +608,11 @@ internal sealed partial class HostWindow : Form
                 Program.Log("process-failed", e.ProcessFailedKind + ";reason=" + e.Reason + ";code=" + e.ExitCode);
                 if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
                     Program.Context.BrowserFailed(environment);
+                else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.GpuProcessExited)
+                {
+                    try { core.PostWebMessageAsJson("{\"channel\":\"alioth-gpu-recovery\"}"); }
+                    catch (Exception error) { Program.LogError("gpu-recovery-message-failed", error); }
+                }
                 else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
                     CheckRendererResponse(core);
                 else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
@@ -567,22 +740,39 @@ internal sealed partial class HostWindow : Form
             path.StartsWith("/ICONOS/", StringComparison.Ordinal);
     }
 
+    private static void LogStartupAsset(string name, HttpRequestMessage request, int attempt,
+        Stopwatch timer, int status = 0, Exception error = null)
+    {
+        string outcome = error == null ? "status=" + status :
+            error.GetType().Name + ";code=" + error.HResult.ToString("X8");
+        Program.Log(name, "path=" + request.RequestUri.AbsolutePath + ";attempt=" + attempt +
+            ";elapsedMs=" + timer.ElapsedMilliseconds + ";" + outcome);
+    }
+
     private static async Task<HttpResponseMessage> FetchStartupAsset(HttpRequestMessage request)
     {
+        var timer = Stopwatch.StartNew();
         try
         {
             using (var deadline = new System.Threading.CancellationTokenSource(4000))
             {
                 var response = await Program.Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, deadline.Token);
                 int status = (int)response.StatusCode;
-                if (status != 502 && status != 503 && status != 504) return response;
+                if (status != 502 && status != 503 && status != 504)
+                {
+                    if (status >= 400) LogStartupAsset("startup-resource-failed", request, 1, timer, status);
+                    return response;
+                }
                 response.Dispose();
-                Program.Log("startup-resource-retry", "status=" + status);
+                LogStartupAsset("startup-resource-retry", request, 1, timer, status);
             }
         }
-        catch (Exception error) when (error is HttpRequestException || error is OperationCanceledException)
+        catch (Exception error)
         {
-            Program.LogError("startup-resource-retry", error);
+            bool retryable = error is HttpRequestException || error is OperationCanceledException;
+            LogStartupAsset(retryable ? "startup-resource-retry" : "startup-resource-failed",
+                request, 1, timer, error: error);
+            if (!retryable) throw;
         }
 
         // Retry a stalled read-only request before the page parser runs out of time.
@@ -590,7 +780,20 @@ internal sealed partial class HostWindow : Form
         using (var deadline = new System.Threading.CancellationTokenSource(8000))
         {
             foreach (var header in request.Headers) retry.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            return await Program.Client.SendAsync(retry, HttpCompletionOption.ResponseContentRead, deadline.Token);
+            timer.Restart();
+            try
+            {
+                var response = await Program.Client.SendAsync(retry, HttpCompletionOption.ResponseContentRead, deadline.Token);
+                int status = (int)response.StatusCode;
+                LogStartupAsset(status >= 400 ? "startup-resource-failed" : "startup-resource-recovered",
+                    retry, 2, timer, status);
+                return response;
+            }
+            catch (Exception error)
+            {
+                LogStartupAsset("startup-resource-failed", retry, 2, timer, error: error);
+                throw;
+            }
         }
     }
 
@@ -897,7 +1100,15 @@ internal sealed partial class HostWindow : Form
         }
         catch (Exception error) { Program.LogError("recovery-prompt-failed", error); return; }
         finally { recoveryDialogOpen = false; }
-        if (decision != DialogResult.Retry || allowClose || IsDisposed) return;
+        if (decision != DialogResult.Retry || allowClose || IsDisposed)
+        {
+            if (decision == DialogResult.Cancel && category == "initialize" && !startupComplete && view.CoreWebView2 == null)
+            {
+                allowClose = true;
+                Close();
+            }
+            return;
+        }
         await RetryRecovery();
     }
 
@@ -942,14 +1153,22 @@ internal sealed partial class HostWindow : Form
         if (previousEnvironment != null) previousEnvironment.BrowserProcessExited += onExited;
         try
         {
+            Program.ReleaseProfileModeLease();
             previous.Dispose();
-            if (previousEnvironment == null ||
-                await Task.WhenAny(processExited.Task, Task.Delay(3500)) == processExited.Task)
+            if ((previousEnvironment == null ||
+                await Task.WhenAny(processExited.Task, Task.Delay(3500)) == processExited.Task) &&
+                !Program.IsProfileModeActive(false))
             {
                 Program.SoftwareRendering = true;
+                ReleaseCachedEnvironment();
+                Program.HoldProfileModeLease(true);
                 Program.Log("startup-software-rendering", "enabled");
             }
-            else Program.Log("startup-software-rendering", "profile-still-in-use");
+            else
+            {
+                Program.HoldProfileModeLease(Program.SoftwareRendering);
+                Program.Log("startup-software-rendering", "profile-still-in-use");
+            }
         }
         finally
         {

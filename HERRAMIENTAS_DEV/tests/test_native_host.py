@@ -213,6 +213,13 @@ class NativeHostTests(unittest.TestCase):
             terminate.assert_called_once_with(0)
             cleanup.assert_called_once_with()
 
+    def test_host_source_enforces_cpu_2d_canvas_and_shared_profile_mode_adaptation(self):
+        source = (ROOT / 'native_host' / 'AliothPDFHost.cs').read_text(encoding='utf-8')
+        self.assertIn('"--disable-accelerated-2d-canvas"', source)
+        self.assertIn('0x8007139F', source)
+        self.assertIn('SyncProfileRenderingMode', source)
+        self.assertIn('EnsureCompatibleController', source)
+
 
 if __name__ == '__main__':
     unittest.main()

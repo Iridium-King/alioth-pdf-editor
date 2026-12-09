@@ -47,6 +47,7 @@ function fixture() {
       async getPage(n) {
         return {
           rotate: 0,
+          async getOperatorList() { return { fnArray: [], argsArray: [] }; },
           getViewport({ scale }) { return { width: 100 * scale, height: 120 * scale, scale }; },
           render({ canvasContext }) {
             const done = deferred();

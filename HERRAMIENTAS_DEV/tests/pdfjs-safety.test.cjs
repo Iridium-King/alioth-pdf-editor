@@ -30,5 +30,41 @@ test('the viewer forces Mozilla’s safe configuration for all document input fo
   assert.ok(requests.every(request => request.isEvalSupported === false));
 
   const html = fs.readFileSync(path.join(root, 'BASE.html'), 'utf8');
-  assert.match(html, /src="libs\/pdf\.js"[^>]*><\/script>\s*<script src="js\/pdfjs-safety\.js"/);
+  assert.match(html, /src="libs\/pdf\.js"[^>]*><\/script>\s*<script src="js\/pdfjs-safety\.js(\?v=[^"]*)?"/);
+});
+
+test('Canvas 2D guard forces willReadFrequently idempotently without altering non-2D contexts', () => {
+  const calls = [];
+  class HTMLCanvasElement {}
+  HTMLCanvasElement.prototype.getContext = function (type, options) {
+    calls.push([type, options]);
+    return options;
+  };
+  class OffscreenCanvas {}
+  OffscreenCanvas.prototype.getContext = function (type, options) {
+    calls.push([type, options]);
+    return options;
+  };
+  const window = { HTMLCanvasElement, OffscreenCanvas, pdfjsLib: { getDocument() {} } };
+  const script = fs.readFileSync(path.join(root, 'js/pdfjs-safety.js'), 'utf8');
+  vm.runInNewContext(script, { window, URL, ArrayBuffer });
+  vm.runInNewContext(script, { window, URL, ArrayBuffer });
+
+  const canvas = new HTMLCanvasElement();
+  const c1 = canvas.getContext('2d');
+  const c2 = canvas.getContext('2d', { alpha: false });
+  const c3 = canvas.getContext('2d', { alpha: false, willReadFrequently: false });
+  const c4 = canvas.getContext('webgl', { antialias: true });
+  const c5 = new OffscreenCanvas().getContext('2d');
+
+  assert.equal(calls.length, 5);
+  assert.equal(c1.willReadFrequently, true);
+  assert.equal(c1.alpha, undefined);
+  assert.equal(c2.willReadFrequently, true);
+  assert.equal(c2.alpha, false);
+  assert.equal(c3.willReadFrequently, true);
+  assert.equal(c3.alpha, false);
+  assert.equal(c4.willReadFrequently, undefined);
+  assert.equal(c4.antialias, true);
+  assert.equal(c5.willReadFrequently, true);
 });

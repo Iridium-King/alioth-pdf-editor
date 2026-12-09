@@ -61,7 +61,7 @@
 
     <!-- Local Core JavaScript Libraries (Fast & Essential) -->
     <script src="libs/pdf.js"></script>
-    <script src="js/pdfjs-safety.js"></script>
+    <script src="js/pdfjs-safety.js?v=3.2.56"></script>
     <script src="libs/pdf-lib.min.js"></script>
     <script src="fonts/fontkit.umd.min.js"></script>
     <script src="libs/FileSaver.min.js"></script>
@@ -5241,6 +5241,14 @@ Arrastra para seleccionar el área · Esc para cancelar">
             <span data-i18n="ctx_move_to">Mover a...</span>
             <div class="ctx-submenu" id="ctx-move-submenu"></div>
         </div>
+        <div class="ctx-item" onclick="app.sidebarAction('move_to_start')">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3h16M12 21V7m-6 6 6-6 6 6"/></svg>
+            <span data-i18n="ctx_move_to_start">Enviar al principio</span>
+        </div>
+        <div class="ctx-item" onclick="app.sidebarAction('move_to_end')">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21h16M12 3v14m-6-6 6 6 6-6"/></svg>
+            <span data-i18n="ctx_move_to_end">Enviar al final</span>
+        </div>
         <div class="ctx-divider"></div>
         <div class="ctx-item" onclick="app.sidebarAction('rotate_l')">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
@@ -5283,7 +5291,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
         <script>window.i18n.setLanguage(window.i18n.getCurrentLanguage());</script>
-    <script type="module" src="js/main.js?v=3.2.55"></script>
+    <script type="module" src="js/main.js?v=3.2.56"></script>
     <!-- MODAL PROPIEDADES CAMPO -->
     <div id="properties-modal"
         style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.54); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(4px);">
