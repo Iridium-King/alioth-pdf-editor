@@ -237,6 +237,10 @@ async function initNativeChrome(titlebar) {
     const pending = new Map();
     let sequence = 0;
     window.chrome.webview.addEventListener('message', event => {
+        if (event.data.channel === 'alioth-window-focus') {
+            titlebar.classList.toggle('window-active', event.data.active === true);
+            return;
+        }
         if (event.data.channel !== 'alioth-window') return;
         const resolve = pending.get(event.data.id);
         if (resolve) { pending.delete(event.data.id); resolve(event.data); }
@@ -249,6 +253,7 @@ async function initNativeChrome(titlebar) {
     });
     const result = await request('init-frameless');
     if (!result?.ok) return;
+    titlebar.classList.toggle('window-active', result.is_active === true);
     document.body.classList.add('native-chrome');
     titlebar.querySelector('.chrome-window-controls').hidden = false;
     const maximize = titlebar.querySelector('[data-window="toggle-maximize"]');

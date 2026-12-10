@@ -329,6 +329,7 @@ internal sealed partial class HostWindow : Form
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
@@ -376,6 +377,33 @@ internal sealed partial class HostWindow : Form
         get { var p = base.CreateParams; p.Style |= 0x000F0000; return p; }
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int disabled = 1; // DWMWA_NCRENDERING_POLICY: DWMNCRP_DISABLED.
+        DwmSetWindowAttribute(Handle, 2, ref disabled, sizeof(int));
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        NotifyWindowFocus(true);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        NotifyWindowFocus(false);
+    }
+
+    private void NotifyWindowFocus(bool active)
+    {
+        if (view == null || view.IsDisposed || view.CoreWebView2 == null) return;
+        try { view.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(new { channel = "alioth-window-focus", active })); }
+        catch (InvalidOperationException) { }
+        catch (COMException) { }
+    }
+
     // Leave a native client border outside WebView2: the child HWND otherwise
     // consumes edge hit tests and mouse events before the form can resize.
     protected override void OnResize(EventArgs e)
@@ -396,6 +424,8 @@ internal sealed partial class HostWindow : Form
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == 0x85) { message.Result = IntPtr.Zero; return; }
+        if (message.Msg == 0x86) { message.Result = new IntPtr(1); return; }
         if (message.Msg == 0x84 && WindowState == FormWindowState.Normal)
         {
             long position = message.LParam.ToInt64();
@@ -905,6 +935,7 @@ internal sealed partial class HostWindow : Form
             var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             view.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(new {
                 channel = "alioth-window", id = data["id"], ok = true,
+                is_active = Form.ActiveForm == this,
                 is_maximized = WindowState == FormWindowState.Maximized,
                 placement = new { maximized = WindowState == FormWindowState.Maximized, rect = new[] { bounds.Left, bounds.Top, bounds.Right, bounds.Bottom } }
             }));

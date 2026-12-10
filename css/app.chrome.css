@@ -12,6 +12,8 @@ body.compact-chrome.reading-mode {
     display: flex; align-items: center; gap: 6px; height: var(--chrome-title-height); min-height: var(--chrome-title-height);
     padding-left: 7px; background: #000; color: #eee; user-select: none; flex-shrink: 0;
 }
+body.native-chrome .app-titlebar { transition: background-color .15s ease; }
+body.native-chrome .app-titlebar.window-active { background-color: #171b24; }
 .chrome-brand { display: flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 11px; padding-right: 8px; order: 0; }
 .chrome-brand img { width: 16px; height: 16px; }
 .chrome-drag-space { width: 64px; min-width: 24px; align-self: stretch; order: 2; }
