@@ -35,6 +35,7 @@ _PROJECT_PREVIEW = not getattr(sys, 'frozen', False) and '--project-preview' in 
 
 class AliothHTTPServer(getattr(http.server, 'ThreadingHTTPServer', http.server.HTTPServer)):
     allow_reuse_address = False
+    request_queue_size = 128  # Absorb simultaneous WebView2 requests while the server resumes.
 
 def create_secure_ssl_context():
     """Valida cadena y hostname; tolera CAs corporativas heredadas sin Key Usage."""

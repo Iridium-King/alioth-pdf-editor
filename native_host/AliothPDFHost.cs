@@ -314,8 +314,10 @@ internal sealed partial class HostWindow : Form
     private readonly System.Windows.Forms.Timer closeTimer = new System.Windows.Forms.Timer { Interval = 15000 };
     private readonly System.Windows.Forms.Timer startupTimer = new System.Windows.Forms.Timer { Interval = 25000 };
     private TaskCompletionSource<bool> startupDeadline;
+    private System.Threading.CancellationTokenSource startupRequests;
+    private System.Threading.SemaphoreSlim startupSlots;
     private string startupStage;
-    private bool startupComplete, startupRetried, splashVisible;
+    private bool startupComplete, startupRetried, startupAssetFailed, splashVisible;
     private CoreWebView2Environment environment;
     private Panel recoveryBar;
     private Button recoveryRetry;
@@ -369,7 +371,7 @@ internal sealed partial class HostWindow : Form
         FormClosing += PrepareClose;
         closeTimer.Tick += CloseTimedOut;
         startupTimer.Tick += StartupTimedOut;
-        FormClosed += delegate { closeTimer.Dispose(); startupTimer.Dispose(); view.Dispose(); };
+        FormClosed += delegate { CancelStartupRequests(); closeTimer.Dispose(); startupTimer.Dispose(); view.Dispose(); };
     }
 
     protected override CreateParams CreateParams
@@ -450,8 +452,21 @@ internal sealed partial class HostWindow : Form
         }
     }
 
+    private void CancelStartupRequests()
+    {
+        if (startupRequests == null) return;
+        startupRequests.Cancel();
+        startupRequests.Dispose();
+        startupRequests = null;
+    }
+
     private void BeginStartup()
     {
+        CancelStartupRequests();
+        startupRequests = new System.Threading.CancellationTokenSource();
+        startupSlots = new System.Threading.SemaphoreSlim(retrying ? 2 : 6);
+        startupAssetFailed = false;
+        recoveryCategory = null;
         startupDeadline = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         startupStage = "environment";
         startupTimer.Stop();
@@ -473,7 +488,7 @@ internal sealed partial class HostWindow : Form
         {
             startupRetried = true;
             Program.Log("startup-retry", startupStage);
-            await RetryRecovery(trySoftware: true);
+            await RetryRecovery(trySoftware: !startupAssetFailed);
         }
         else if (!splashVisible) QueueRecovery("startup-timeout", true);
     }
@@ -708,6 +723,7 @@ internal sealed partial class HostWindow : Form
 
     private async void ProxyResource(object sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
+        var source = view;
         using (var deferred = e.GetDeferral())
         {
             try
@@ -737,6 +753,7 @@ internal sealed partial class HostWindow : Form
                     using (var response = await (startupAsset ? FetchStartupAsset(request) :
                         Program.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)))
                     {
+                        if (source != view || source.IsDisposed) return;
                         var headers = new StringBuilder();
                         foreach (var header in response.Headers)
                             if (!String.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
@@ -744,6 +761,7 @@ internal sealed partial class HostWindow : Form
                         foreach (var header in response.Content.Headers)
                             headers.Append(header.Key + ": " + String.Join(", ", header.Value) + "\r\n");
                         var content = await response.Content.ReadAsByteArrayAsync();
+                        if (source != view || source.IsDisposed) return;
                         e.Response = Program.Environment.CreateWebResourceResponse(new MemoryStream(content),
                             (int)response.StatusCode, response.ReasonPhrase, headers.ToString());
                     }
@@ -751,6 +769,7 @@ internal sealed partial class HostWindow : Form
             }
             catch (Exception error)
             {
+                if (source != view || source.IsDisposed) return;
                 Program.LogError("resource-failed", error);
                 try
                 {
@@ -779,52 +798,56 @@ internal sealed partial class HostWindow : Form
             ";elapsedMs=" + timer.ElapsedMilliseconds + ";" + outcome);
     }
 
-    private static async Task<HttpResponseMessage> FetchStartupAsset(HttpRequestMessage request)
+    private async Task<HttpResponseMessage> FetchStartupAsset(HttpRequestMessage request)
     {
-        var timer = Stopwatch.StartNew();
+        var slots = startupSlots;
+        var token = startupRequests.Token;
+        await slots.WaitAsync(token);
         try
         {
-            using (var deadline = new System.Threading.CancellationTokenSource(4000))
+            for (int attempt = 1; ; attempt++)
             {
-                var response = await Program.Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, deadline.Token);
-                int status = (int)response.StatusCode;
-                if (status != 502 && status != 503 && status != 504)
+                token.ThrowIfCancellationRequested();
+                var timer = Stopwatch.StartNew();
+                using (var deadline = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(token))
+                using (var fetch = new HttpRequestMessage(HttpMethod.Get, request.RequestUri))
                 {
-                    if (status >= 400) LogStartupAsset("startup-resource-failed", request, 1, timer, status);
+                    foreach (var header in request.Headers) fetch.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                    deadline.CancelAfter(attempt == 1 ? 4000 : 8000);
+                    HttpResponseMessage response;
+                    try
+                    {
+                        response = await Program.Client.SendAsync(fetch, HttpCompletionOption.ResponseContentRead, deadline.Token);
+                    }
+                    catch (Exception error)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        bool retry = attempt == 1 && (error is HttpRequestException || error is OperationCanceledException);
+                        LogStartupAsset(retry ? "startup-resource-retry" : "startup-resource-failed", request, attempt, timer, error: error);
+                        if (retry) continue;
+                        startupAssetFailed = true;
+                        throw;
+                    }
+                    if (token.IsCancellationRequested)
+                    {
+                        response.Dispose();
+                        token.ThrowIfCancellationRequested();
+                    }
+                    int status = (int)response.StatusCode;
+                    if (attempt == 1 && (status == 502 || status == 503 || status == 504))
+                    {
+                        response.Dispose();
+                        LogStartupAsset("startup-resource-retry", request, attempt, timer, status);
+                        continue;
+                    }
+                    if (status >= 500) startupAssetFailed = true;
+                    if (status >= 400 || attempt > 1)
+                        LogStartupAsset(status >= 400 ? "startup-resource-failed" : "startup-resource-recovered", request, attempt, timer, status);
                     return response;
                 }
-                response.Dispose();
-                LogStartupAsset("startup-resource-retry", request, 1, timer, status);
             }
         }
-        catch (Exception error)
-        {
-            bool retryable = error is HttpRequestException || error is OperationCanceledException;
-            LogStartupAsset(retryable ? "startup-resource-retry" : "startup-resource-failed",
-                request, 1, timer, error: error);
-            if (!retryable) throw;
-        }
-
-        // Retry a stalled read-only request before the page parser runs out of time.
-        using (var retry = new HttpRequestMessage(HttpMethod.Get, request.RequestUri))
-        using (var deadline = new System.Threading.CancellationTokenSource(8000))
-        {
-            foreach (var header in request.Headers) retry.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            timer.Restart();
-            try
-            {
-                var response = await Program.Client.SendAsync(retry, HttpCompletionOption.ResponseContentRead, deadline.Token);
-                int status = (int)response.StatusCode;
-                LogStartupAsset(status >= 400 ? "startup-resource-failed" : "startup-resource-recovered",
-                    retry, 2, timer, status);
-                return response;
-            }
-            catch (Exception error)
-            {
-                LogStartupAsset("startup-resource-failed", retry, 2, timer, error: error);
-                throw;
-            }
-        }
+        finally { slots.Release(); }
     }
 
     private async void NewWindow(object sender, CoreWebView2NewWindowRequestedEventArgs e)
