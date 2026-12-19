@@ -1,7 +1,15 @@
-const ALIOTH_VERSION = '3.2.61';
+const ALIOTH_VERSION = '3.2.62';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.62',
+        date: '2026-12-19',
+        items: [
+            { type: 'improve', text: 'La traducción reutiliza los ajustes de texto y agrupa los errores por página para reconstruir la copia más rápido.' },
+            { type: 'fix', text: 'Los enlaces conservan sus destinos al traducir y guardar el PDF, incluso entre páginas idénticas.' }
+        ]
+    },
     {
         version: '3.2.61',
         date: '2026-12-19',

@@ -38,6 +38,44 @@ function loadPdfApp(consoleObject = console) {
   return { app: windowObject.app, context };
 }
 
+test('saving remaps native direct, GoTo and named links to the actual output page after reordering', async () => {
+  const { app, context } = loadPdfApp();
+  app.toggleLoader = () => {};
+  const snapshot = await vm.runInNewContext(`(async () => {
+    const { PDFDocument, PDFName, PDFString } = PDFLib;
+    const doc = await PDFDocument.create();
+    const start = doc.addPage(), target = doc.addPage();
+    doc.addPage();
+    const obj = value => doc.context.obj(value);
+    const dest = obj([target.ref, 'XYZ', 12, 64, null]);
+    const named = PDFString.of('chapter');
+    doc.catalog.set(PDFName.of('Names'), obj({ Dests: { Kids: [{ Names: [named, {D:dest}] }] } }));
+    const links = [{ Dest:dest }, { A:{ S:'GoTo', D:dest } }, { Dest:named },
+      { A:{ S:'URI', URI:PDFString.of('https://example.invalid/') } }];
+    start.node.set(PDFName.of('Annots'), obj(links.map((link, i) => doc.context.register(obj({
+      Type:'Annot', Subtype:'Link', Rect:[0, i*20, 80, i*20+16], ...link
+    })))));
+    const bytes = await doc.save();
+    return { schemaVersion:1, docId:'links', revision:1, payload:{
+      document:{ name:'links.pdf', currentIndex:0, scale:1 },
+      pages:[0,2,1].map(pageIndex => ({sourceId:'s', pageIndex, objects:[], rotation:0})),
+      sources:[{ sourceId:'s', buffer:bytes.buffer }]
+    }};
+  })()`, context);
+  const prepared = await app.prepareDocumentPdf(snapshot);
+  const { PDFDocument, PDFName } = context.PDFLib;
+  const output = await PDFDocument.load(prepared.bytes);
+  const refs = output.getPage(0).node.Annots();
+  const key = PDFName.of;
+  for (let i = 0; i < 3; i++) {
+    const link = refs.lookup(i);
+    const dest = link.lookup(key('Dest')) || link.lookup(key('A')).lookup(key('D'));
+    assert.equal(dest.get(0), output.getPage(2).ref);
+    assert.equal(String(dest), '[ ' + output.getPage(2).ref + ' /XYZ 12 64 null ]');
+  }
+  assert.equal(refs.lookup(3).lookup(key('A')).lookup(key('URI')).decodeText(), 'https://example.invalid/');
+});
+
 test('vector drawings do not fall through to image embedding', async () => {
   const warnings = [];
   const consoleObject = Object.create(console);

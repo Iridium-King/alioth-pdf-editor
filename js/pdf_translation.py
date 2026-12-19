@@ -4,6 +4,19 @@ from contextlib import contextmanager
 from statistics import median
 import unicodedata
 
+# El motor nativo serializa las llamadas. Solo se conserva geometría, nunca el PDF ni los textos.
+_fit_cache = {}
+
+def _translation_fits(pdf_hash, fonts):
+    key = (pdf_hash, hashlib.sha256(json.dumps(fonts, sort_keys=True).encode()).digest())
+    now = time.monotonic()
+    if _fit_cache.get("key") != key or now >= _fit_cache["expires"]:
+        _fit_cache.update(key=key, expires=now + 300, fits={})
+    return _fit_cache["fits"]
+
+def _fit_key(item):
+    return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).digest()
+
 class TranslationOccurrenceError(ValueError):
     def __init__(self, code, item, index, stage):
         super().__init__(code)
@@ -28,7 +41,9 @@ class TranslationRedactionBatchError(ValueError):
 def _normal(value):
     return "".join(str(value).split()).casefold()
 
-def _translation_apply_diagnostic(data_bytes, occurrences, item, index, stage, code):
+def _translation_apply_diagnostic(pdf_hash, occurrences, item, index, stage, code):
+    if "__file__" not in globals() and not os.environ.get("ALIOTH_TRANSLATION_DIAGNOSTIC_LOG"):
+        return
     try:
         identifier = str(item.get("id", ""))
         if not re.fullmatch(r"native:[A-Za-z0-9_-]+:\d+:\d+", identifier):
@@ -36,7 +51,7 @@ def _translation_apply_diagnostic(data_bytes, occurrences, item, index, stage, c
         entry = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
             "event": "translation_apply_item_failed",
-            "pdfSha256": hashlib.sha256(data_bytes).hexdigest()[:16],
+            "pdfSha256": pdf_hash[:16],
             "selectedUnits": len(occurrences),
             "occurrenceIndex": index,
             "occurrenceId": identifier,
@@ -51,12 +66,12 @@ def _translation_apply_diagnostic(data_bytes, occurrences, item, index, stage, c
     except (OSError, TypeError, ValueError):
         pass
 
-def _translation_apply_phase(data_bytes, occurrences, stage, started, page_index=None):
-    if len(occurrences) < 100:
+def _translation_apply_phase(pdf_hash, occurrences, stage, started, page_index=None):
+    if len(occurrences) < 100 or ("__file__" not in globals() and not os.environ.get("ALIOTH_TRANSLATION_DIAGNOSTIC_LOG")):
         return
     try:
         entry = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
-                 "event": "translation_apply_phase", "pdfSha256": hashlib.sha256(data_bytes).hexdigest()[:16],
+                 "event": "translation_apply_phase", "pdfSha256": pdf_hash[:16],
                  "selectedUnits": len(occurrences), "stage": stage,
                  "durationMs": round((time.perf_counter() - started) * 1000)}
         if page_index is not None:
@@ -122,9 +137,12 @@ def _translation_page(doc, pno, cache):
         page = doc[pno]
         textpage = page.get_textpage(flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
         spans = _translation_spans(textpage)
-        cache["pages"][pno] = {"page": page, "textpage": textpage, "spans": spans,
+        by_text = {}
+        for span in spans:
+            by_text.setdefault(_normal(span["text"]), []).append(span)
+        cache["pages"][pno] = {"page": page, "by_text": by_text, "spans": spans,
                                "scan": _is_scanned_page(page), "widgets": [widget.rect for widget in (page.widgets() or [])],
-                               "lines": _translation_thin_lines(page)}
+                                "lines": None}
     return cache["pages"][pno]
 
 def _translation_thin_lines(page):
@@ -143,7 +161,9 @@ def _translation_reflow_padding(context, clip, targets, horizontal=7.5, vertical
     occupied = [fitz.Rect(span["bbox"]) for span in context["spans"]
                 if span not in targets and str(span.get("text", "")).strip()]
     occupied.extend(context["widgets"])
-    occupied.extend(context.get("lines", ()))
+    if context.get("lines") is None:
+        context["lines"] = _translation_thin_lines(context["page"])
+    occupied.extend(context["lines"])
     padded = fitz.Rect(clip)
 
     def clear(candidate, strip):
@@ -208,6 +228,33 @@ def _translation_characters(spans):
     # Al reabrir, el motor PDF puede cambiar alias de fuente o redondear
     # coordenadas sin modificar el contenido visible.
     return Counter(char["c"] for span in spans for char in span["chars"] if char["c"].strip())
+
+def _translation_links(page):
+    count = sum(kind == fitz.PDF_ANNOT_LINK for _, kind, _ in page.annot_xrefs())
+    if count:
+        # Al guardar pueden cambiar los números de objeto, pero no el destino ni el área.
+        return count, [{k: v for k, v in link.items() if k != "xref"} for link in page.get_links()]
+
+@contextmanager
+def _translation_keep_links(page, links):
+    if not links or any(kind == fitz.PDF_ANNOT_REDACT for _, kind, _ in page.annot_xrefs()):
+        yield
+        return
+    # MuPDF elimina los enlaces que cruzan el texto. Trabajar sobre una copia
+    # sin enlaces conserva incluso destinos con nombre y anotaciones directas.
+    pdf = fitz.mupdf
+    obj = pdf.pdf_page_from_fz_page(page.this).obj()
+    original = pdf.pdf_dict_gets(obj, "Annots")
+    working = pdf.pdf_copy_array(original)
+    for i in reversed(range(pdf.pdf_array_len(working))):
+        annot = pdf.pdf_array_get(working, i)
+        if pdf.pdf_to_name(pdf.pdf_dict_gets(annot, "Subtype")) == "Link":
+            pdf.pdf_array_delete(working, i)
+    pdf.pdf_dict_puts(obj, "Annots", working)
+    try:
+        yield
+    finally:
+        pdf.pdf_dict_puts(obj, "Annots", original)
 
 def _translation_unerased_items(items, written_spans, excess):
     remaining = _translation_glyphs(written_spans)
@@ -281,9 +328,10 @@ def _translation_erase_rect(clip, targets, spans):
     for span in spans:
         if any(span is target for target in targets) or not span["text"].strip():
             continue
-        neighbor = fitz.Rect(span["bbox"])
-        if neighbor.x1 <= clip.x0 + 0.001 or neighbor.x0 >= clip.x1 - 0.001:
+        x0, y0, x1, y1 = span["bbox"]
+        if x1 <= clip.x0 + 0.001 or x0 >= clip.x1 - 0.001 or y1 + 0.05 < top or y0 - 0.05 > bottom:
             continue
+        neighbor = fitz.Rect(span["bbox"])
         neighbor += (0, -0.05, 0, 0.05)
         bands = [(a, b) for start, end in bands
                  for a, b in [(start, min(end, neighbor.y0)), (max(start, neighbor.y1), end)] if b > a]
@@ -361,10 +409,13 @@ def _translation_plan(doc, item, fonts, cache):
         raise ValueError("TRANSLATION_SCAN_REQUIRES_RECONSTRUCTION")
     if any(clip.intersects(rect) for rect in context["widgets"]):
         raise ValueError("TRANSLATION_FORM_INTERSECTION")
-    matches = [span for span in context["spans"] if _normal(span.get("text", "")) == _normal(item["sourceText"])
-               and all(abs(a - b) <= 0.05 for a, b in zip(span["bbox"], clip))
+    matches = [span for span in context["by_text"].get(_normal(item["sourceText"]), ())
+               if all(abs(a - b) <= 0.05 for a, b in zip(span["bbox"], clip))
                and (not item.get("origin") or all(abs(a - b) <= 0.05 for a, b in zip(span["origin"], item["origin"])))]
-    targets = matches or [span for span in context["spans"] if (clip + (-0.05, -0.05, 0.05, 0.05)).contains(fitz.Rect(span["bbox"]))]
+    targets = matches
+    if not targets:
+        bounds = clip + (-0.05, -0.05, 0.05, 0.05)
+        targets = [span for span in context["spans"] if bounds.contains(fitz.Rect(span["bbox"]))]
     source_match = (matches and all(_normal(span["text"]) == _normal(matches[0]["text"]) and
                                     all(abs(a - b) <= 0.05 for a, b in zip(span["bbox"], matches[0]["bbox"]))
                                     for span in matches))
@@ -389,7 +440,9 @@ def _translation_plan(doc, item, fonts, cache):
             erase.append(_translation_erase_rect(row_clip, row, context["spans"]))
     else:
         erase = [_translation_erase_rect(clip, targets, context["spans"])]
+    fit_key = _fit_key(item)
     item = dict(item)
+    item.pop("reflowPadding", None)
     if scan_overlay or reflow:
         # La geometría OCR puede provenir de una capa invisible. Insertar en
         # caja evita usar una línea base que no representa la imagen visible.
@@ -406,6 +459,17 @@ def _translation_plan(doc, item, fonts, cache):
         if key not in cache["fonts"]:
             cache["fonts"][key] = _translation_font(doc, key, fonts)
         return cache["fonts"][key]
+    def planned(clip, buffer, name, layout):
+        removed = None if cache["check_only"] else _translation_glyphs(targets)
+        return item, clip, buffer, name, erase, removed, layout, background
+
+    saved = cache["fits"].get(fit_key)
+    if saved is not None:
+        adjustments, fitted_clip, layout = saved
+        item.update(adjustments)
+        _, buffer, name = load_font(item["fontKey"])
+        return planned(fitted_clip, buffer, name, layout)
+
     try:
         font, buffer, name = load_font(requested_key)
     except Exception:
@@ -445,7 +509,7 @@ def _translation_plan(doc, item, fonts, cache):
     origin = item.get("origin")
     layout = _translation_layout(targets, item)
     def measure(candidate):
-        lengths = [width * layout["scale_x"] for width in font.char_lengths(text, fontsize=size)]
+        lengths = [width * layout["scale_x"] for width in widths]
         if candidate != size:
             lengths = [length * candidate / size for length in lengths]
         advances, advance = [], 0.0
@@ -482,11 +546,15 @@ def _translation_plan(doc, item, fonts, cache):
         test_page.set_contents(context["blank"])
         if _translation_write(test_page, item, clip, name, layout) < 0 or _translation_text(test_page, clip) != _normal(text):
             return None
-        return _translation_glyphs(_translation_spans(test_page.get_textpage()))
+        return True
 
     original_scale_x = layout["scale_x"]
     minimum = min(size, max(size * (0.55 if adaptive else 0.8), 6.0 if adaptive else 8.0))
+    widths = None
     def fit_current_font():
+        nonlocal widths
+        if origin:
+            widths = font.char_lengths(text, fontsize=size)
         layout["scale_x"] = original_scale_x
         item["fontSize"] = size
         inserted = probe(size)
@@ -498,7 +566,8 @@ def _translation_plan(doc, item, fonts, cache):
                 if variable > 0:
                     candidate = min(size, (clip.x1 - origin[0] + 0.04 - fixed) / variable * size)
             if candidate >= minimum:
-                inserted = probe(candidate)
+                if candidate != size:
+                    inserted = probe(candidate)
                 if inserted is None:
                     inserted = probe(minimum)
                     if inserted is not None:
@@ -551,7 +620,13 @@ def _translation_plan(doc, item, fonts, cache):
     item["fontName"] = font.name
     item["fontSubstituted"] = bool(item.get("fontSubstituted"))
     item["adjusted"] = item["fontSize"] < original_size - 0.0001 or layout["scale_x"] < original_scale_x - 0.0001 or item["fontSubstituted"]
-    return item, clip, buffer, name, erase, _translation_glyphs(targets), inserted, layout, background
+    if len(cache["fits"]) < 4096 and len(text) <= 512:
+        if not origin or layout["positions"] is not None or abs(layout["spacing"]) <= 0.01:
+            layout.pop("advances", None)
+        fields = ("fontKey", "fontSize", "originalFontSize", "originalHorizontalScale", "horizontalScale",
+                  "fontName", "fontSubstituted", "adjusted", "reflowPadding")
+        cache["fits"][fit_key] = ({k: item[k] for k in fields if k in item}, clip, layout)
+    return planned(clip, buffer, name, layout)
 
 def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json, check_only):
     if hasattr(data_bytes, 'to_py'):
@@ -560,14 +635,24 @@ def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json,
         data_bytes = bytes(data_bytes)
     occurrences = json.loads(occurrences_json)
     fonts = json.loads(fonts_json)
+    pdf_hash = hashlib.sha256(data_bytes).hexdigest()
+    fits = _translation_fits(pdf_hash, fonts)
     doc = fitz.open(stream=data_bytes, filetype="pdf")
-    cache = {"fonts": {}, "pages": {}}
+    cache = {"fonts": {}, "pages": {}, "fits": fits, "check_only": check_only}
     try:
+        failed_pages = {}
         def verification_failed(page_index, stage):
-            _translation_apply_diagnostic(data_bytes, occurrences,
+            _translation_apply_diagnostic(pdf_hash, occurrences,
                                           {"id": f"page:{page_index}", "pageIndex": page_index},
                                           -1, stage, "TRANSLATION_OUTPUT_UNVERIFIED")
-            raise TranslationVerificationError(page_index, stage)
+            failed_pages[page_index] = stage
+
+        def reject_failed_pages():
+            if failed_pages:
+                first = next(iter(failed_pages))
+                error = TranslationVerificationError(first, failed_pages[first])
+                error.occurrence_ids = [item["id"] for item in occurrences if item["pageIndex"] in failed_pages]
+                raise error
 
         by_page, checks = {}, []
         phase_started = time.perf_counter()
@@ -583,43 +668,53 @@ def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json,
             status = "FONT_UNAVAILABLE" if code == "TRANSLATION_FONT_UNAVAILABLE" else "OVERFLOW" if code == "TRANSLATION_OVERFLOW" else "UNSUPPORTED_LAYOUT"
             return {"id": item["id"], "status": status, "code": code}
 
+        retry_pages = set()
         for occurrence_index, item in enumerate(occurrences):
             try:
                 plan = _translation_plan(doc, item, fonts, cache)
-                checks.append(ready_check(item, plan[0]))
-                by_page.setdefault(item["pageIndex"], []).append(plan)
+                if check_only:
+                    checks.append(ready_check(item, plan[0]))
+                else:
+                    by_page.setdefault(item["pageIndex"], []).append(plan)
             except ValueError as error:
                 if not check_only:
-                    _translation_apply_diagnostic(data_bytes, occurrences, item, occurrence_index, "plan", str(error))
+                    _translation_apply_diagnostic(pdf_hash, occurrences, item, occurrence_index, "plan", str(error))
                     raise TranslationOccurrenceError(str(error), item, occurrence_index, "plan") from error
                 checks.append(rejected_check(item, error))
+                retry_pages.add(item["pageIndex"])
         if check_only:
             by_id = {check["id"]: check for check in checks}
-            ready = [item for item in occurrences if by_id[item["id"]]["status"] == "READY"]
-            if len(ready) < len(occurrences):
+            if retry_pages:
+                ready = [item for item in occurrences if item["pageIndex"] in retry_pages
+                         and by_id[item["id"]]["status"] == "READY"]
                 for _ in range(8):
-                    for context in cache["pages"].values():
+                    if not ready:
+                        break
+                    for pno in retry_pages:
+                        context = cache["pages"].pop(pno, {})
                         if "probe" in context:
                             context["probe"].close()
-                    cache = {"fonts": cache["fonts"], "pages": {}}
-                    next_ready = []
+                    retry_pages.clear()
                     for item in ready:
+                        fits.pop(_fit_key(item), None)
                         try:
                             plan = _translation_plan(doc, item, fonts, cache)
                             by_id[item["id"]] = ready_check(item, plan[0])
-                            next_ready.append(item)
                         except ValueError as error:
                             by_id[item["id"]] = rejected_check(item, error)
-                    if len(next_ready) == len(ready):
+                            retry_pages.add(item["pageIndex"])
+                    if not retry_pages:
                         break
-                    ready = next_ready
+                    ready = [item for item in ready if item["pageIndex"] in retry_pages
+                             and by_id[item["id"]]["status"] == "READY"]
                 else:
                     for item in ready:
+                        fits.pop(_fit_key(item), None)
                         by_id[item["id"]] = {"id": item["id"], "status": "UNSUPPORTED_LAYOUT", "code": "TRANSLATION_PREFLIGHT_UNSTABLE"}
             checks = [by_id[item["id"]] for item in occurrences]
             return json.dumps(checks)
 
-        _translation_apply_phase(data_bytes, occurrences, "plan", phase_started)
+        _translation_apply_phase(pdf_hash, occurrences, "plan", phase_started)
         phase_started = time.perf_counter()
 
         expected_pages = {}
@@ -629,12 +724,14 @@ def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json,
             page = doc[pno]
             _translation_safe_erases(items, cache["pages"][pno]["spans"])
             expected = _translation_characters(cache["pages"][pno]["spans"])
-            for _, _, _, _, erases, removed, _, _, background in items:
-                expected.subtract(glyph[0] for glyph in removed.elements())
-                for erase in erases:
-                    page.add_redact_annot(erase, fill=background)
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=0)
-            _translation_apply_phase(data_bytes, occurrences, "redaction_page", page_started, pno)
+            links = _translation_links(page)
+            with _translation_keep_links(page, links):
+                for _, _, _, _, erases, removed, _, background in items:
+                    expected.subtract(glyph[0] for glyph in removed.elements())
+                    for erase in erases:
+                        page.add_redact_annot(erase, fill=background)
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=0)
+            _translation_apply_phase(pdf_hash, occurrences, "redaction_page", page_started, pno)
             written_spans = _translation_spans(page.get_textpage())
             actual = _translation_characters(written_spans)
             if actual != expected:
@@ -642,24 +739,24 @@ def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json,
                 if not affected:
                     verification_failed(pno, "redaction_verify")
                 redaction_failures.extend((pno, identifier) for identifier in affected)
-            expected_pages[pno] = expected
+            expected_pages[pno] = expected, links
+        _translation_apply_phase(pdf_hash, occurrences, "redaction", phase_started)
+        reject_failed_pages()
         if redaction_failures:
-            _translation_apply_phase(data_bytes, occurrences, "redaction", phase_started)
             positions = {item["id"]: index for index, item in enumerate(occurrences)}
             for pno, identifier in redaction_failures:
                 item = occurrences[positions[identifier]]
-                _translation_apply_diagnostic(data_bytes, occurrences, item, positions[identifier],
+                _translation_apply_diagnostic(pdf_hash, occurrences, item, positions[identifier],
                                               "redaction_verify", "TRANSLATION_NEIGHBOR_INTERSECTION")
             raise TranslationRedactionBatchError([identifier for _, identifier in redaction_failures], redaction_failures[0][0])
-        _translation_apply_phase(data_bytes, occurrences, "redaction", phase_started)
         phase_started = time.perf_counter()
         for pno, items in by_page.items():
             page_started = time.perf_counter()
             page = doc[pno]
-            expected = expected_pages[pno]
+            expected, _ = expected_pages[pno]
             font_names = {entry[4] for entry in page.get_fonts(full=True)}
             inserted_fonts = {}
-            for index, (item, clip, buffer, name, _, _, inserted, layout, _) in enumerate(items):
+            for index, (item, clip, buffer, name, _, _, layout, _) in enumerate(items):
                 expected.update(char for char in item["translatedText"] if char.strip())
                 if buffer:
                     if item["fontKey"] not in inserted_fonts:
@@ -673,30 +770,40 @@ def reconstruct_translated_occurrences(data_bytes, occurrences_json, fonts_json,
                 remaining = _translation_write(page, item, clip, name, layout)
                 if remaining < 0:
                     occurrence_index = next((position for position, candidate in enumerate(occurrences) if candidate.get("id") == item.get("id")), -1)
-                    _translation_apply_diagnostic(data_bytes, occurrences, item, occurrence_index, "write", "TRANSLATION_OVERFLOW")
+                    _translation_apply_diagnostic(pdf_hash, occurrences, item, occurrence_index, "write", "TRANSLATION_OVERFLOW")
                     raise TranslationOccurrenceError("TRANSLATION_OVERFLOW", item, occurrence_index, "write")
 
             written = _translation_spans(page.get_textpage())
             if _translation_characters(written) != expected:
                 verification_failed(pno, "write_verify")
+                continue
             for item, clip, *_ in items:
                 if (_normal(item["translatedText"]) not in _translation_text_from_spans(written, clip)
                         and _normal(item["translatedText"]) not in _translation_text(page, clip)):
                     verification_failed(pno, "location_verify")
-            _translation_apply_phase(data_bytes, occurrences, "write_page", page_started, pno)
-        _translation_apply_phase(data_bytes, occurrences, "write_verify", phase_started)
+                    break
+            _translation_apply_phase(pdf_hash, occurrences, "write_page", page_started, pno)
+        _translation_apply_phase(pdf_hash, occurrences, "write_verify", phase_started)
+        reject_failed_pages()
         phase_started = time.perf_counter()
         output = io.BytesIO()
         # No usar clean=True: reescribe fuentes TrueType defectuosas de terceros,
         # aumenta el tiempo y puede cambiar sus alias aunque la página sea igual.
-        doc.save(output, garbage=4, deflate=True)
-        _translation_apply_phase(data_bytes, occurrences, "save", phase_started)
+        # La deduplicación puede fusionar dos páginas idénticas y desviar el destino.
+        has_links = any(links for _, links in expected_pages.values()) or any(
+            kind == fitz.PDF_ANNOT_LINK for n in range(doc.page_count) if n not in expected_pages
+            for _, kind, _ in doc.page_annot_xrefs(n))
+        doc.save(output, garbage=2 if has_links else 4, deflate=True)
+        _translation_apply_phase(pdf_hash, occurrences, "save", phase_started)
         phase_started = time.perf_counter()
         with fitz.open(stream=output.getvalue(), filetype="pdf") as reopened:
-            for pno, expected in expected_pages.items():
-                if _translation_characters(_translation_spans(reopened[pno].get_textpage())) != expected:
+            for pno, (expected, links) in expected_pages.items():
+                page = reopened[pno]
+                if (_translation_characters(_translation_spans(page.get_textpage())) != expected
+                        or _translation_links(page) != links):
                     verification_failed(pno, "reopen_verify")
-        _translation_apply_phase(data_bytes, occurrences, "reopen_verify", phase_started)
+        _translation_apply_phase(pdf_hash, occurrences, "reopen_verify", phase_started)
+        reject_failed_pages()
         return bytes(output.getvalue())
     finally:
         for context in cache["pages"].values():

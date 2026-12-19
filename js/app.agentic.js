@@ -667,7 +667,10 @@ async function reconstructReviewedTextReplacements(snapshot, scope, parameters =
             result = await executor.reconstructTranslatedOccurrences(group.source.buffer, { occurrences: group.occurrences });
         } catch (error) {
             if (error?.message === 'TRANSLATION_OUTPUT_UNVERIFIED' && Number.isSafeInteger(error.failedPageIndex)) {
-                error.failedOccurrenceIds = group.occurrences.filter(item => item.pageIndex === error.failedPageIndex).map(item => item.id);
+                const failed = new Set(error.failedOccurrenceIds || []);
+                const pages = new Set([error.failedPageIndex]);
+                for (const item of group.occurrences) if (failed.has(item.id)) pages.add(item.pageIndex);
+                error.failedOccurrenceIds = group.occurrences.filter(item => pages.has(item.pageIndex)).map(item => item.id);
             }
             throw error;
         }

@@ -21,6 +21,70 @@ Object.assign(app, {
                 return false;
             },
 
+            _restoreCopiedLinkTargets: function (out, copied) {
+                const { PDFName, PDFArray, PDFDict, PDFNull } = PDFLib;
+                const key = PDFName.of;
+                const targets = new Map();
+                for (const { source, page } of copied) {
+                    if (!targets.has(source.node)) targets.set(source.node, page.ref);
+                }
+                const names = new Map();
+                function namedTarget(doc, name) {
+                    if (!names.has(doc)) {
+                        const table = new Map(), seen = new Set();
+                        const legacy = doc.catalog.lookup(key('Dests'));
+                        if (legacy instanceof PDFDict) {
+                            for (const k of legacy.keys()) table.set(k.decodeText(), legacy.lookup(k));
+                        }
+                        const root = doc.catalog.lookup(key('Names'));
+                        const pending = [root instanceof PDFDict && root.lookup(key('Dests'))];
+                        while (pending.length) {
+                            const node = pending.pop();
+                            if (!(node instanceof PDFDict) || seen.has(node)) continue;
+                            seen.add(node);
+                            const entries = node.lookup(key('Names')), kids = node.lookup(key('Kids'));
+                            if (entries instanceof PDFArray) {
+                                for (let i = 0; i + 1 < entries.size(); i += 2) {
+                                    const label = entries.lookup(i)?.decodeText?.();
+                                    if (label != null) table.set(label, entries.lookup(i + 1));
+                                }
+                            }
+                            if (kids instanceof PDFArray) {
+                                for (let i = 0; i < kids.size(); i++) pending.push(kids.lookup(i));
+                            }
+                        }
+                        names.set(doc, table);
+                    }
+                    const value = names.get(doc).get(name);
+                    return value instanceof PDFDict ? value.lookup(key('D')) : value;
+                }
+                // copyPages puede crear una referencia a una copia fuera del árbol de páginas.
+                for (const { source, page } of copied) {
+                    const original = source.node.Annots(), result = page.node.Annots();
+                    if (!original || !result) continue;
+                    for (let i = 0; i < original.size(); i++) {
+                        const link = original.lookup(i), copy = result.lookup(i);
+                        if (!(link instanceof PDFDict) || link.lookup(key('Subtype')) !== key('Link')
+                            || !(copy instanceof PDFDict) || copy.lookup(key('Subtype')) !== key('Link')) continue;
+                        const direct = link.has(key('Dest'));
+                        const action = direct ? link : link.lookup(key('A'));
+                        if (!(action instanceof PDFDict) || (!direct && action.lookup(key('S')) !== key('GoTo'))) continue;
+                        const field = key(direct ? 'Dest' : 'D');
+                        const destination = action.lookup(field);
+                        if (!destination) continue;
+                        const coords = destination instanceof PDFArray ? destination : namedTarget(source.doc, destination.decodeText?.());
+                        if (!(coords instanceof PDFArray) || !coords.size()) continue;
+                        const target = coords.lookup(0);
+                        const ref = target === source.node ? page.ref : targets.get(target);
+                        const owner = direct ? copy : copy.lookup(key('A'));
+                        if (!ref || !(owner instanceof PDFDict)) continue;
+                        const dest = out.context.obj([ref]);
+                        for (let j = 1; j < coords.size(); j++) dest.push(coords.lookup(j) ?? PDFNull);
+                        owner.set(field, dest);
+                    }
+                }
+            },
+
             _importNativeFormFieldsFromPage: function (pdfDoc, copiedPage, importedRefs = new Set()) {
                 const annots = copiedPage.node.lookupMaybe(PDFLib.PDFName.of('Annots'), PDFLib.PDFArray);
                 if (!annots) return importedRefs;
@@ -1120,6 +1184,7 @@ Object.assign(app, {
                     // If we load the same source doc multiple times, resources (fonts, images) are duplicated in output
                     const loadedSourceDocs = {};
                     const importedNativeFieldRefs = new Set();
+                    const copiedPages = [];
 
                     let _docPageIdx = 0;
                     for (const p of pagesToProcess) {
@@ -1149,6 +1214,7 @@ Object.assign(app, {
 
                             [cp] = await out.copyPages(srcDoc, [p.pageIndex]);
                             out.addPage(cp);
+                            copiedPages.push({ source: srcDoc.getPage(p.pageIndex), page: cp });
                             pageAlreadyAdded = true;
                             this._importNativeFormFieldsFromPage(out, cp, importedNativeFieldRefs);
                         }
@@ -3011,6 +3077,8 @@ Object.assign(app, {
                         if (!pageAlreadyAdded) out.addPage(cp);
                     }
 
+                    this._restoreCopiedLinkTargets(out, copiedPages);
+
                     // Add transparent PDF link annotations after every output page exists.
                     // This preserves each object's appearance and supports forward page links.
                     pagesToProcess.forEach((p, pageIndex) => {
@@ -3163,26 +3231,20 @@ for entry in tab_data:
     if not ordered_xrefs:
         continue
 
-    # Set /Annots array on the page in the new order
-    # /Annots can contain non-widget annotations too — preserve those first
-    page_xref = page.xref
-    try:
-        annots_str = doc.xref_get_key(page_xref, 'Annots')
-        # Parse existing annots to find non-widget xrefs
-        import re
-        non_widget_xrefs = []
-        if annots_str and annots_str[0] == '[':
-            for m in re.finditer(r'(\d+)\s+0\s+R', annots_str[1]):
-                xref = int(m.group(1))
-                if xref not in managed:
-                    non_widget_xrefs.append(xref)
-    except Exception:
-        non_widget_xrefs = []
-
-    # Build new /Annots array: widgets in tab order, then other annotations
-    all_xrefs = ordered_xrefs + non_widget_xrefs
-    new_annots = '[' + ' '.join(f'{x} 0 R' for x in all_xrefs) + ']'
-    doc.xref_set_key(page_xref, 'Annots', new_annots)
+    # Reordenar solo los campos para conservar enlaces y demás anotaciones.
+    pdf = fitz.mupdf
+    annots = pdf.pdf_dict_gets(pdf.pdf_page_from_fz_page(page.this).obj(), "Annots")
+    fields = dict.fromkeys(ordered_xrefs)
+    slots = []
+    for i in range(pdf.pdf_array_len(annots)):
+        ref = pdf.pdf_array_get(annots, i)
+        xref = pdf.pdf_to_num(ref)
+        if xref in fields:
+            fields[xref] = ref
+            slots.append(i)
+    if len(slots) == len(fields) and None not in fields.values():
+        for i, ref in zip(slots, fields.values()):
+            pdf.pdf_array_put(annots, i, ref)
 
 import io, base64
 out = io.BytesIO()
@@ -3346,7 +3408,7 @@ if bookmark_data:
         pass
 
 out2 = io.BytesIO()
-doc.save(out2, deflate=True, garbage=3, clean=True)
+doc.save(out2, deflate=True, garbage=2 if any(k == fitz.PDF_ANNOT_LINK for n in range(len(doc)) for _, k, _ in doc.page_annot_xrefs(n)) else 3, clean=True)
 doc.close()
 base64.b64encode(out2.getvalue()).decode('ascii')
 `);
@@ -3437,7 +3499,7 @@ for f in files:
             desc=f["desc"])
         existing.add(f["name"])
 buf = io.BytesIO()
-out_doc.save(buf, deflate=True, garbage=3)
+out_doc.save(buf, deflate=True, garbage=2 if any(k == fitz.PDF_ANNOT_LINK for n in range(len(out_doc)) for _, k, _ in out_doc.page_annot_xrefs(n)) else 3)
 out_doc.close()
 base64.b64encode(buf.getvalue()).decode("ascii")
 `);

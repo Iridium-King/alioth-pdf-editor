@@ -107,6 +107,27 @@ test('a page verification failure retains only that source page and applies the 
   assert.equal(calls, 2);
 });
 
+test('a single retry excludes all pages rejected by the same verification pass', async () => {
+  const { app, first, windowObject, options } = fixture();
+  first.pages.push({ ...first.pages[0], id: 'third', pageIndex: 2 });
+  options.scope.pages = [0, 1, 2];
+  const prepared = await app.prepareTextTranslationReview(options);
+  const calls = [];
+  const reconstruct = windowObject.PythonManager.reconstructTranslatedOccurrences;
+  windowObject.PythonManager.reconstructTranslatedOccurrences = async (bytes, { occurrences }) => {
+    calls.push(Array.from(occurrences, item => item.pageIndex));
+    if (calls.length === 1) throw Object.assign(new Error('TRANSLATION_OUTPUT_UNVERIFIED'), {
+      failedPageIndex: 0, failedStage: 'redaction_verify',
+      failedOccurrenceIds: occurrences.filter(item => item.pageIndex !== 1).map(item => item.id)
+    });
+    return reconstruct(bytes, { occurrences });
+  };
+  const result = await app.applyTextTranslationReview(prepared.reviewId, prepared.items.map(item => item.unitId));
+  assert.equal(result.status, 'review');
+  assert.equal(result.lateRejectedCount, 2);
+  assert.deepEqual(calls, [[0, 1, 2], [1]]);
+});
+
 test('concurrent identical preparations share work and both receive progress and separate review IDs', async () => {
   const { app, calls, options } = fixture({ delay: 10 });
   const progressA = [], progressB = [];
