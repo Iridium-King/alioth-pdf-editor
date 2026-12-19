@@ -530,6 +530,35 @@ Object.assign(app, {
                 mainView.onscroll = null;
             },
 
+            _openingPages: new WeakMap(),
+
+            prepareOpeningPage: async function (doc) {
+                const first = doc.pages[0];
+                if (!first || (typeof localStorage !== 'undefined' && localStorage.getItem('alioth_default_page-mode') === 'single')) return;
+                const scale = doc.scale || 1;
+                const source = doc.sources[first.sourceId];
+                const pdf = source?.doc;
+                if (!pdf) return;
+                const canvas = document.createElement('canvas');
+                const render = this.renderBackgroundPage(doc, 0, canvas, scale, document.createElement('div'), this._continuousSessionToken);
+                let timer;
+                try {
+                    await Promise.race([render, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+                    if (canvas._renderedScale === scale && canvas._pdfPage && source.doc === pdf && doc.pages[0] === first) {
+                        this._openingPages.set(first, { canvas, pdf });
+                    } else this.releaseBackgroundCanvas(canvas);
+                } finally { clearTimeout(timer); }
+            },
+
+            takeOpeningPage: function (page, pdf, scale, sessionToken) {
+                const prepared = this._openingPages.get(page);
+                if (!prepared) return null;
+                this._openingPages.delete(page);
+                if (prepared.pdf !== pdf || prepared.canvas._renderedScale !== scale) return null;
+                prepared.canvas._renderedSessionToken = sessionToken;
+                return prepared.canvas;
+            },
+
             renderPanelContent: function (panelId, framePage = null) {
                 const panelState = this.splitView[panelId];
                 const elements = this.getPanelElements(panelId);
@@ -6057,7 +6086,8 @@ Object.assign(app, {
                         wrapper.id = `page-wrapper-${panelId}-${i}`;
                         wrapper.dataset.index = i;
                         wrapper.dataset.pageId = p.id;
-                        bgCanvas = document.createElement('canvas');
+                        if (i === 0) bgCanvas = this.takeOpeningPage(p, doc.sources[p.sourceId]?.doc, newScale, sessionToken);
+                        if (!bgCanvas) bgCanvas = document.createElement('canvas');
                         bgCanvas.className = 'bg-page-canvas';
                         wrapper.appendChild(bgCanvas);
                         stack.appendChild(wrapper);

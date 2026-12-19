@@ -293,18 +293,22 @@ Object.assign(app, {
                     }
                 }
 
-                if (!doc || doc.pages.length > 0) { const newId = this.createNewTab(fileName); doc = this.docs.find(d => d.id === newId); }
-                else { doc.name = fileName; this.renderTabs(); }
-                if (typeof this.updateWindowTitle === 'function') this.updateWindowTitle();
-
                 if (file.type.startsWith('image/')) {
+                    if (!doc || doc.pages.length) {
+                        const newId = this.createNewTab(fileName);
+                        doc = this.docs.find(d => d.id === newId);
+                    } else {
+                        doc.name = fileName;
+                        this.renderTabs();
+                    }
+                    this.updateWindowTitle?.();
                     doc.originalPath = await this.resolveFileOriginPath?.(file) || null;
                     await this.insertImageAsPage(file, doc, 0);
                     if (typeof this.updateWindowTitle === 'function') this.updateWindowTitle();
                     return;
                 }
 
-                this.toggleLoader(true);
+                this.toggleLoader(true, undefined, true);
                 try {
                     // Una sola copia del buffer — se reutiliza para pdf.js y para recientes
                     const buffer = await file.arrayBuffer();
@@ -318,9 +322,6 @@ Object.assign(app, {
                             ? `El archivo "${file._sourceOfficeName || fileName}" no pudo convertirse a PDF correctamente.`
                             : `"${fileName}" no es un PDF válido (cabecera incorrecta). El archivo puede estar corrupto o tener formato incorrecto.`;
                         this.showToast('❌ ' + msg);
-                        const emptyIdx = this.docs.findIndex(d => d.id === doc.id && d.pages.length === 0);
-                        if (emptyIdx > -1) { this.docs.splice(emptyIdx, 1); this.renderTabs(); }
-                        this.toggleLoader(false);
                         return;
                     }
 
@@ -345,12 +346,7 @@ Object.assign(app, {
                     let pdf;
                     try { pdf = await loadingTask.promise; }
                     catch(passErr) {
-                        if (_passwordCancelled) {
-                            const emptyIdx = this.docs.findIndex(d => d.id === doc.id && d.pages.length === 0);
-                            if (emptyIdx > -1) { this.docs.splice(emptyIdx, 1); this.renderTabs(); }
-                            this.toggleLoader(false);
-                            return;
-                        }
+                        if (_passwordCancelled) return;
                         throw passErr;
                     }
                     const srcId = 'src_' + Date.now();
@@ -359,6 +355,10 @@ Object.assign(app, {
                     const source = { buffer, doc: pdf };
                     if (protectionRequired) source.metadata = { protectionRequired: true };
                     if (_capturedPassword) Object.defineProperty(source, 'password', { value: _capturedPassword, writable: true, configurable: true });
+                    if (!doc || !this.docs.includes(doc) || doc.pages.length) {
+                        const newId = this.createNewTab(fileName, false);
+                        doc = this.docs.find(d => d.id === newId);
+                    } else doc.name = fileName;
                     doc.sources[srcId] = source;
 
                     for (let i = 0; i < pdf.numPages; i++) {
@@ -377,6 +377,7 @@ Object.assign(app, {
                     doc.filePath = resolvedOriginPath;
                     await this.applyDefaultDocumentZoom?.(doc, pdf);
                     await this.setDocumentBaseline(doc.id);
+                    const firstPage = this.prepareOpeningPage?.(doc).catch(error => console.warn('PDF preview unavailable:', error));
                     if (resolvedOriginPath && typeof this.bindOpenedFilePath === 'function') {
                         try {
                             await this.bindOpenedFilePath(doc.id, resolvedOriginPath);
@@ -385,17 +386,18 @@ Object.assign(app, {
                             console.warn('[NativeSave] no se pudo vincular el archivo de origen', bindingError);
                         }
                     }
+                    await firstPage;
+                    if (!this.docs.includes(doc)) return;
                     this.switchTab(doc.id);
 
                     // Diferir operaciones pesadas para no bloquear la primera renderización
                     setTimeout(() => {
-                        this.saveState();
+                        if (this.docs.includes(doc)) this.saveState(doc.id);
                     }, 0);
 
                     // Guardar en recientes de forma asíncrona sin bloquear UI
                     this.addToRecentDocs(fileName, '', buffer).catch(e => console.warn('Recents error:', e));
                     if (typeof this.updateWindowTitle === 'function') this.updateWindowTitle();
-                    this.toggleLoader(false);
                     return doc;
 
                 } catch (e) {
@@ -404,10 +406,9 @@ Object.assign(app, {
                         ? `PDF inválido o corrupto: "${fileName}".`
                         : e.message;
                     this.showToast('❌ Error al abrir: ' + friendly);
-                    const emptyIdx = this.docs.findIndex(d => d.id === doc.id && d.pages.length === 0);
-                    if (emptyIdx > -1) { this.docs.splice(emptyIdx, 1); this.renderTabs(); }
+                } finally {
+                    this.toggleLoader(false);
                 }
-                this.toggleLoader(false);
             },
 
             insertPDF: async function (file, targetIndex = null) {

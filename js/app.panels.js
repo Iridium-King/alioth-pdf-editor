@@ -776,13 +776,15 @@ Object.assign(app, {
             // FAVORITES & RECENTS SYSTEM (HYBRID APPROACH)
             // ============================================================
 
-            getFavoriteDocs: async function () {
+            getFavoriteDocs: async function (home = false) {
                 try {
                     if (!this.db) return [];
-                    const favorites = await this.db.favorites.toArray();
+                    const favorites = home
+                        ? await this.db.favorites.orderBy('cachedDate').reverse().limit(4).toArray()
+                        : await this.db.favorites.toArray();
                     const decrypted = [];
                     for (const f of favorites) {
-                        decrypted.push(await this.decryptRecord(f, ['name', 'data']));
+                        decrypted.push(await this.decryptRecord(f, home ? ['name'] : ['name', 'data']));
                     }
                     return decrypted.sort((a, b) => b.cachedDate - a.cachedDate);
                 } catch (error) {
@@ -806,13 +808,13 @@ Object.assign(app, {
                 }
             },
 
-            getMostUsedDocs: async function () {
+            getMostUsedDocs: async function (home = false) {
                 try {
                     if (!this.db) return [];
-                    const recents = await this.db.recents.orderBy('count').reverse().limit(10).toArray();
+                    const recents = await this.db.recents.orderBy('count').reverse().limit(home ? 4 : 10).toArray();
                     const decrypted = [];
                     for (const r of recents) {
-                        decrypted.push(await this.decryptRecord(r, ['name', 'data', 'path']));
+                        decrypted.push(await this.decryptRecord(r, home ? ['name'] : ['name', 'data', 'path']));
                     }
                     return decrypted;
                 } catch (error) {
@@ -896,14 +898,16 @@ Object.assign(app, {
 
                     const now = Date.now();
 
-                    // Check if already exists in memory
-                    const recents = await this.db.recents.toArray();
                     let existing = null;
-                    for (const r of recents) {
-                        const dec = await this.decryptRecord(r, ['name']);
-                        if (dec.name === filename) {
-                            existing = r;
-                            break;
+                    if (!this.dbKey) {
+                        existing = await this.db.recents.where('name').equals(filename).first();
+                    } else {
+                        for (const r of await this.db.recents.toArray()) {
+                            const dec = await this.decryptRecord(r, ['name']);
+                            if (dec.name === filename) {
+                                existing = r;
+                                break;
+                            }
                         }
                     }
 
@@ -945,13 +949,7 @@ Object.assign(app, {
                     }
 
                     // Keep only last 20 recents
-                    const allRecents = await this.db.recents.orderBy('lastOpened').reverse().toArray();
-                    if (allRecents.length > 20) {
-                        const toDelete = allRecents.slice(20);
-                        for (const rec of toDelete) {
-                            await this.db.recents.delete(rec.id);
-                        }
-                    }
+                    await this.db.recents.orderBy('lastOpened').reverse().offset(20).delete();
                 } catch (error) {
                     console.error('Error adding to recents:', error);
                 }
@@ -1132,14 +1130,7 @@ Object.assign(app, {
                     if (!this.db) return;
 
                     const threeDaysAgo = Date.now() - (3 * 24 * 60 * 60 * 1000);
-                    const oldRecents = await this.db.recents.where('lastOpened').below(threeDaysAgo).toArray();
-
-                    if (oldRecents.length > 0) {
-                        for (const rec of oldRecents) {
-                            await this.db.recents.delete(rec.id);
-                        }
-                        console.log(`🗑️ Auto-cleared ${oldRecents.length} old recents (>3 days)`);
-                    }
+                    await this.db.recents.where('lastOpened').below(threeDaysAgo).delete();
                 } catch (error) {
                     console.error('Error auto-clearing old recents:', error);
                 }
@@ -1152,7 +1143,7 @@ Object.assign(app, {
                 // Renderizar documentos más usados
                 const mostUsedList = document.getElementById('most-used-docs-list');
                 if (mostUsedList) {
-                    const mostUsedDocs = await this.getMostUsedDocs();
+                    const mostUsedDocs = await this.getMostUsedDocs(true);
                     const displayDocs = mostUsedDocs.filter(Boolean).slice(0, 4);
 
                     if (displayDocs.length === 0) {
@@ -1180,7 +1171,7 @@ Object.assign(app, {
                 // Renderizar documentos favoritos
                 const favoriteList = document.getElementById('favorite-docs-list');
                 if (favoriteList) {
-                    const favoriteDocs = await this.getFavoriteDocs();
+                    const favoriteDocs = await this.getFavoriteDocs(true);
                     const displayDocs = favoriteDocs.slice(0, 4);
 
                     if (displayDocs.length === 0) {

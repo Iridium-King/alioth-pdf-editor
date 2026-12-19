@@ -61,7 +61,7 @@ function fixture() {
     }
   };
   const context = {
-    window: { app: {} }, console,
+    window: { app: {} }, console, setTimeout, clearTimeout,
     document: {
       getElementById(id) { return id.startsWith('page-wrapper-') ? wrappers[Number(id.split('-').at(-1))] : null; },
       querySelectorAll() { return []; },
@@ -82,6 +82,26 @@ function fixture() {
   });
   return { app, doc, elements, wrappers, tasks, annotationCalls };
 }
+
+test('opening page is reused once, only for the original document and scale', async () => {
+  for (const change of ['none', 'zoom', 'source']) {
+    const { app, doc, tasks, wrappers } = fixture();
+    const prepare = app.prepareOpeningPage(doc);
+    await tick();
+    tasks[0].resolve();
+    await prepare;
+    const session = app._continuousSessionToken = Symbol();
+    const source = change === 'source' ? {} : doc.sources.source.doc;
+    const scale = change === 'zoom' ? 2 : 1;
+    const bg = app.takeOpeningPage(doc.pages[0], source, scale, session);
+    if (change === 'none') {
+      assert.equal(bg.pixels, 'page-1');
+      await app.renderBackgroundPage(doc, 0, bg, scale, wrappers[0], session);
+      assert.equal(tasks.length, 1);
+    } else assert.equal(bg, null);
+    assert.equal(app.takeOpeningPage(doc.pages[0], doc.sources.source.doc, 1, session), null);
+  }
+});
 
 test('precarga y página activa comparten una sola tarea; el contenido aparece completo', async () => {
   const f = fixture(), bg = f.wrappers[0].bg;

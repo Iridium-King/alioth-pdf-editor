@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from _process_lifecycle import track_host
@@ -71,7 +72,12 @@ def launch_native_host(url, bundle, launch_external=lambda action: action(), pro
     with _lock:
         _sessions[token] = event
         use_software = any(process.poll() is None for process in _software_processes)
-    options = {'env': dict(os.environ, ALIOTH_WEBVIEW_SOFTWARE='1')} if use_software else {}
+    options = {}
+    if use_software:
+        options['env'] = dict(os.environ, ALIOTH_WEBVIEW_SOFTWARE='1')
+    if getattr(sys, 'frozen', False) and not any(
+            (Path(sys.executable).parent / folder).is_dir() for folder in ('js', 'css', 'libs', 'fonts')):
+        options['env'] = dict(options.get('env', os.environ), ALIOTH_BUNDLED_UI='1')
     process = None
     ready = False
     late_ready = False

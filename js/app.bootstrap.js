@@ -44,10 +44,18 @@ const app = window.app;
                 if (window.__aliothNativeHost && !(await app.nativeChromeReady)) {
                     throw new Error('No se pudo iniciar la barra de título.');
                 }
+                if (window.__aliothPdfRequest && app._startupOpening && !app.isLocked) {
+                    // Let slow or password-protected documents finish with the window controls available.
+                    let timer;
+                    try {
+                        await Promise.race([app._startupOpening, new Promise(resolve => { timer = setTimeout(resolve, 1200); })]);
+                    } finally { clearTimeout(timer); }
+                }
             } catch (error) {
                 state = 'editor-failed';
                 console.error('No se pudo iniciar ALIOTH PDF EDITOR.', error);
             }
+            window.__aliothFinishSplash?.();
             if (window.__aliothNativeHost) {
                 window.chrome.webview.postMessage({ channel: 'alioth-startup', state });
             }

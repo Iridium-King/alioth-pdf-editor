@@ -1670,11 +1670,11 @@ _result
                 const _urlParams = new URLSearchParams(window.location.search);
                 const _openFile  = _urlParams.get('openfile') || _urlParams.get('open') || _urlParams.get('file');
                 const _readMode  = _urlParams.get('readmode') === '1';
-                const startupFile = _openFile ? fetch('/open-file?path=' + encodeURIComponent(_openFile))
+                const startupFile = window.__aliothPdfRequest || (_openFile ? fetch('/open-file?path=' + encodeURIComponent(_openFile))
                     .then(async response => {
                         if (!response.ok) throw new Error('HTTP ' + response.status);
                         return { arrayBuffer: await response.arrayBuffer() };
-                    }).catch(error => ({ error })) : null;
+                    }).catch(error => ({ error })) : null);
                 const openStartupFile = async () => {
                     if (startupFile) {
                         try {
@@ -1699,8 +1699,8 @@ _result
                                 '.webp': 'image/webp'
                             };
                             const mimeType = mimeMap[ext] || 'application/pdf';
-                            const file = new File([arrayBuffer], fileName, { type: mimeType });
-                            if (ext === '.pdf') file._aliothSourcePath = _openFile;
+                            const file = ext === '.pdf' ? this._pdfFromPath(_openFile, fileName, arrayBuffer)
+                                : new File([arrayBuffer], fileName, { type: mimeType });
                             
                             if (typeof this.smartOpenFile === 'function') {
                                 await this.smartOpenFile(file);
@@ -1769,10 +1769,17 @@ _result
                 this.initLucideIcons(); // Lucide icons
                 this.setupObjectContextMenu(); // Setup context menu for objects
 
-                void openStartupFile();
+                if (_openFile) {
+                    this._startupOpening = openStartupFile().finally(() => {
+                        if (window.__aliothPdfRequest) {
+                            delete window.__aliothPdfRequest;
+                            document.documentElement.classList.remove('opening-pdf');
+                            if (!this.isLocked) this.renderHomeDocuments();
+                        }
+                    });
+                }
                 console.log("Alioth PDF Editor Iniciado (Con Auto-Guardado + Interact.js)");
                 console.log(`📦 VERSION: ${ALIOTH_VERSION}`);
-                window.__aliothFinishSplash?.();
                 // Resaltado de campos activo por defecto
                 if (!this._readingMode) document.body.classList.add('fields-highlighted');
 
@@ -2752,8 +2759,9 @@ _result
                 this._toastTimeout = setTimeout(() => toast.classList.remove('show'), visibleMs);
             },
 
-            toggleLoader: function (show, msg) {
+            toggleLoader: function (show, msg, openingPdf = false) {
                 const l = document.getElementById('loader');
+                l.classList.toggle('opening-pdf', show && openingPdf);
                 l.style.display = show ? 'flex' : 'none';
                 if (show && msg) document.getElementById('loader-msg').innerText = msg;
                 if (!show) document.getElementById('loader-msg').innerText = 'Procesando...';
@@ -2893,10 +2901,15 @@ _result
                 }
             },
 
+            _pdfFromPath: function (path, name, bytes) {
+                return { name, type: 'application/pdf', size: bytes.byteLength,
+                    _aliothSourcePath: path, arrayBuffer: async () => bytes };
+            },
+
             openFileFromPath: async function (filePath) {
                 if (!filePath) return;
                 try {
-                    this.toggleLoader(true, 'Abriendo documento...');
+                    this.toggleLoader(true, 'Abriendo documento...', /\.pdf$/i.test(filePath));
                     const resp = await fetch('/open-file?path=' + encodeURIComponent(filePath));
                     if (!resp.ok) throw new Error('HTTP ' + resp.status);
                     const arrayBuffer = await resp.arrayBuffer();
@@ -2919,17 +2932,14 @@ _result
                         '.webp': 'image/webp'
                     };
                     const mimeType = mimeMap[ext] || 'application/pdf';
-                    const file = new File([arrayBuffer], fileName, { type: mimeType });
+                    const file = ext === '.pdf' ? this._pdfFromPath(filePath, fileName, arrayBuffer)
+                        : new File([arrayBuffer], fileName, { type: mimeType });
                     file._aliothSourcePath = filePath;
 
-                    if (typeof this.smartOpenFile === 'function') {
-                        await this.smartOpenFile(file);
-                    } else if (typeof this.openFile === 'function') {
-                        await this.openFile(file);
-                    }
-
+                    const opened = typeof this.smartOpenFile === 'function'
+                        ? await this.smartOpenFile(file) : await this.openFile(file);
                     try { window.focus(); } catch (_) {}
-                    this.showToast('Documento abierto.');
+                    if (ext !== '.pdf' || opened) this.showToast('Documento abierto.');
                 } catch (err) {
                     console.error('Error abriendo archivo desde ruta:', err);
                     console.error('Detalle al abrir archivo:', err);
@@ -4263,8 +4273,7 @@ ${fieldsSummary}`;
                     }
                 }
 
-                // Render documents on home screen
-                this.renderHomeDocuments();
+                if (!window.__aliothPdfRequest) this.renderHomeDocuments();
                 this.updateWindowTitle();
                 
                 // Fields highlight

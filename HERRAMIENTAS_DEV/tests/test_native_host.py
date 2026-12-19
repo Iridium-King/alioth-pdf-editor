@@ -43,6 +43,17 @@ class NativeHostTests(unittest.TestCase):
         process.poll.return_value = 0
         self.assertEqual(native.active_host_count(), 0)
 
+    def test_packaged_startup_respects_external_ui_overrides(self):
+        def launch(arguments, **options):
+            native.notify_ready(arguments[-1])
+            return Mock(poll=Mock(return_value=None))
+        with patch.object(sys, 'frozen', True, create=True), patch.object(native.subprocess, 'Popen', side_effect=launch) as popen:
+            for folder, bundled in [(ROOT / 'native_host', True), (ROOT, False)]:
+                with patch.object(sys, 'executable', str(folder / 'editor.exe')):
+                    self.assertTrue(native.launch_native_host('http://127.0.0.1:8877/BASE.html', ROOT))
+                    env = popen.call_args.kwargs.get('env', {})
+                    self.assertEqual(env.get('ALIOTH_BUNDLED_UI') == '1', bundled)
+
     def test_missing_host_keeps_the_existing_browser_fallback(self):
         with patch.object(native, 'host_executable', return_value=None), patch.object(native.subprocess, 'Popen') as launch:
             self.assertFalse(native.launch_native_host('http://127.0.0.1:8877/BASE.html', ROOT))

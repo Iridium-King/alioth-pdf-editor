@@ -95,6 +95,40 @@ test('native splash waits for the host to hide its controls before revealing the
   }
 });
 
+test('direct PDF starts reading once, with a splash only after 500 ms of startup', async () => {
+  for (const slow of [false, true]) {
+    const messages = [], requests = [], saved = new Map(), classes = new Set();
+    let timer;
+    const window = {
+      __aliothNativeHost: true, __aliothLogonSession: 'test',
+      chrome: { webview: { postMessage: message => messages.push(message.state) } }
+    };
+    vm.runInNewContext(splashScript, {
+      window, URLSearchParams, location: { search: '?openfile=a%20b.PDF' },
+      fetch(url) { requests.push(url); return Promise.resolve({ ok: true, arrayBuffer: async () => 'pdf' }); },
+      performance: { now: () => 120 },
+      setTimeout(callback, delay) { assert.equal(delay, 380); timer = callback; return 1; },
+      clearTimeout() { timer = null; },
+      localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) },
+      document: {
+        documentElement: { classList: { add: key => classes.add(key), remove: key => classes.delete(key) } },
+        getElementById: () => ({})
+      }
+    });
+    assert.deepEqual(requests, ['/open-file?path=a%20b.PDF']);
+    window.__aliothStartSplash();
+    assert.ok(classes.has('skip-splash'));
+    if (slow) timer();
+    window.__aliothFinishSplash();
+    assert.equal(classes.has('alioth-starting'), false);
+    assert.equal(saved.size, slow ? 1 : 0);
+    if (!slow) assert.equal(timer, null);
+    assert.deepEqual(messages, slow ? ['splash-visible', 'splash-finished'] : ['splash-finished']);
+    assert.equal((await window.__aliothPdfRequest).arrayBuffer, 'pdf');
+    assert.equal(requests.length, 1);
+  }
+});
+
 test('browser splash completes without waiting for a native host', () => {
   let faded = false, removed = false;
   const window = {};
@@ -130,10 +164,10 @@ function openingApp() {
   app.docs = [];
   app.activeDocId = null;
   let sequence = 0;
-  app.createNewTab = name => {
+  app.createNewTab = (name, activate = true) => {
     const doc = { id: 'doc-' + ++sequence, name, pages: [], sources: {} };
     app.docs.push(doc);
-    app.activeDocId = doc.id;
+    if (activate) app.activeDocId = doc.id;
     return doc.id;
   };
   for (const name of ['migrateOldFavoritesAndRecents', 'clearOldRecents', 'setDocumentBaseline', 'addToRecentDocs']) {
@@ -198,6 +232,69 @@ test('normal startup creates one empty tab and a second PDF keeps the first docu
   assert.deepEqual(app.docs.map(doc => doc.name), ['primero.pdf', 'segundo.pdf']);
   assert.equal(app.docs[0].pages.length, 1);
   assert.equal(app.docs[1].pages.length, 1);
+});
+
+test('second PDF keeps the first tab active until the new page is prepared', async () => {
+  const { app, file } = openingApp();
+  const original = await app.openFile(file('first.pdf'));
+  let finish;
+  app.prepareOpeningPage = () => new Promise(resolve => { finish = resolve; });
+  const bytes = await file('next.pdf').arrayBuffer();
+  const pdf = app._pdfFromPath('D:/next.pdf', 'next.pdf', bytes);
+  const opening = app.openFile(pdf);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.getDoc(), original);
+  assert.equal(app.docs.length, 2);
+  finish();
+  const next = await opening;
+  assert.equal(app.getDoc(), next);
+  assert.equal(next.filePath, 'D:/next.pdf');
+  assert.equal(Object.values(next.sources)[0].buffer, bytes);
+});
+
+test('invalid header and cancelled password leave the open document unchanged', async () => {
+  const { app, context, file } = openingApp();
+  const original = await app.openFile(file('first.pdf'));
+  await app.openFile({ ...file('bad.pdf'), arrayBuffer: async () => new ArrayBuffer(0) });
+  let cancelled = false;
+  context.prompt = () => null;
+  context.pdfjsLib.PasswordResponses = { INCORRECT_PASSWORD: 2 };
+  context.pdfjsLib.getDocument = () => {
+    const task = {};
+    task.promise = new Promise((resolve, reject) => {
+      task.destroy = () => { cancelled = true; reject(new Error('cancelled')); };
+      queueMicrotask(() => task.onPassword(null, 1));
+    });
+    return task;
+  };
+  await app.openFile(file('locked.pdf'));
+  assert.equal(cancelled, true);
+  assert.deepEqual(app.docs, [original]);
+  assert.equal(app.getDoc(), original);
+});
+
+test('recents use the name index for plain names and compare decrypted names when protected', async () => {
+  for (const encrypted of [false, true]) {
+    const { app } = loadAppModules(['js/app.panels.js']);
+    const record = { id: 5, name: encrypted ? 'ciphertext' : 'same.pdf', count: 2 };
+    let indexed, scanned = false, saved, kept;
+    app.dbKey = encrypted ? {} : null;
+    app.db = { recents: {
+      where: field => ({ equals: name => ({ first() { indexed = [field, name]; return record; } }) }),
+      toArray() { scanned = true; return [record]; },
+      put(value) { saved = value; },
+      orderBy: () => ({ reverse: () => ({ offset: n => ({ delete() { kept = n; } }) }) })
+    } };
+    app.decryptRecord = async r => ({ ...r, name: 'same.pdf' });
+    app.encryptRecord = async r => ({ ...r, name: record.name });
+    await app.addToRecentDocs('same.pdf', '', new ArrayBuffer(10));
+    assert.equal(scanned, encrypted);
+    assert.deepEqual(indexed, encrypted ? undefined : ['name', 'same.pdf']);
+    assert.equal(saved.id, 5);
+    assert.equal(saved.count, 3);
+    assert.equal(saved.size, 10);
+    assert.equal(kept, 20);
+  }
 });
 
 test('smart opening waits for PDF loading and returns the Office conversion promise', async () => {

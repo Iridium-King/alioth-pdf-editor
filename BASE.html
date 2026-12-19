@@ -9,30 +9,74 @@
     (() => {
         const parameters = new URLSearchParams(location.search);
         let skip = ['detach', 'transferToken', 'token'].some(key => parameters.has(key));
+        const file = parameters.get('openfile') || parameters.get('open') || parameters.get('file');
+        const direct = !skip && /\.pdf$/i.test(file || '');
+        let splashTimer, remember;
+        if (window.__aliothNativeHost) {
+            document.documentElement.classList.add('alioth-starting');
+            if (direct) {
+                document.documentElement.classList.add('opening-pdf');
+                window.__aliothPdfRequest = fetch('/open-file?path=' + encodeURIComponent(file))
+                    .then(async response => {
+                        if (!response.ok) throw new Error('HTTP ' + response.status);
+                        return { arrayBuffer: await response.arrayBuffer() };
+                    }).catch(error => ({ error }));
+            }
+        }
         try {
             const session = window.__aliothLogonSession;
             const storage = session ? localStorage : sessionStorage;
             const key = session ? 'alioth_splash_logon' : 'alioth_splash_seen';
             const value = session || '1';
             skip = skip || storage.getItem(key) === value;
-            if (!skip) storage.setItem(key, value);
+            remember = () => storage.setItem(key, value);
+            if (!skip && !direct) remember();
         } catch (_) {}
-        window.__aliothSkipSplash = skip;
-        if (skip) document.documentElement.classList.add('skip-splash');
+        window.__aliothSkipSplash = skip || direct;
+        if (window.__aliothSkipSplash) document.documentElement.classList.add('skip-splash');
+        window.__aliothStartSplash = () => {
+            if (skip) return;
+            const show = () => {
+                splashTimer = null;
+                if (direct) {
+                    try { remember?.(); } catch (_) {}
+                    window.__aliothSkipSplash = false;
+                    document.documentElement.classList.remove('skip-splash');
+                }
+                document.getElementById('splash-logo').src = 'ICONOS/ALIOTH TDAH STUDIOS LOGO 2.png';
+                if (window.__aliothNativeHost) window.chrome.webview.postMessage({ channel: 'alioth-startup', state: 'splash-visible' });
+            };
+            if (direct) splashTimer = setTimeout(show, Math.max(0, 500 - performance.now()));
+            else show();
+        };
         window.__aliothDismissSplash = () => {
             const splash = document.getElementById('alioth-splash');
             if (!splash) return;
-            if (skip) { splash.remove(); return; }
+            if (window.__aliothSkipSplash) { splash.remove(); return; }
             splash.classList.add('fade-out');
             setTimeout(() => splash.remove(), 160);
         };
         window.__aliothFinishSplash = () => {
+            if (splashTimer != null) clearTimeout(splashTimer);
+            document.documentElement.classList.remove?.('alioth-starting');
             if (window.__aliothNativeHost) {
                 window.chrome.webview.postMessage({ channel: 'alioth-startup', state: 'splash-finished' });
             } else window.__aliothDismissSplash();
         };
     })();
     </script>
+    <style>
+        html.alioth-starting, html.alioth-starting body { background: #1d1e25 !important; transition: none !important; }
+        html.alioth-starting body > :not(#alioth-splash):not(#alioth-unlock-overlay) { visibility: hidden; }
+        html.opening-pdf #workspace-empty-msg { display: none !important; }
+        #loader.opening-pdf {
+            background: rgba(29, 30, 37, 0.32);
+            backdrop-filter: none;
+            -webkit-backdrop-filter: none;
+            animation: pdf-loader-in 100ms 250ms backwards;
+        }
+        @keyframes pdf-loader-in { from { opacity: 0; } to { opacity: 1; } }
+    </style>
     <script src="js/preferences.js?v=appearance-1"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ALIOTH PDF EDITOR</title>
@@ -127,10 +171,7 @@
 </div>
 
 <script>
-if (!window.__aliothSkipSplash) {
-    document.getElementById('splash-logo').src = 'ICONOS/ALIOTH TDAH STUDIOS LOGO 2.png';
-    if (window.__aliothNativeHost) window.chrome.webview.postMessage({ channel: 'alioth-startup', state: 'splash-visible' });
-}
+window.__aliothStartSplash();
 </script>
 
 <!-- Pantalla de bloqueo de la app para cifrado local -->
@@ -5291,7 +5332,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
         <script>window.i18n.setLanguage(window.i18n.getCurrentLanguage());</script>
-    <script type="module" src="js/main.js?v=3.2.57"></script>
+    <script type="module" src="js/main.js?v=3.2.58"></script>
     <!-- MODAL PROPIEDADES CAMPO -->
     <div id="properties-modal"
         style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.54); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(4px);">

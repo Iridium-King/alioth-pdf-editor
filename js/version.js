@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.57';
+const ALIOTH_VERSION = '3.2.58';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.58',
+        date: '2026-12-19',
+        items: [{ type: 'improve', text: 'Al abrir un PDF, el editor prepara la primera página antes de cambiar de pestaña y omite la bienvenida en las aperturas rápidas.' }]
+    },
     {
         version: '3.2.57',
         date: '2026-12-19',

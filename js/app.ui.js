@@ -3851,14 +3851,13 @@ equalize_pages(js_data, js_params_json)
                 if (Number.isFinite(scale) && scale > 0) doc.scale = Math.max(0.2, Math.min(5, scale));
             },
 
-            createNewTab: function (name = "Sin Título") {
+            createNewTab: function (name = "Sin Título", activate = true) {
                 const id = 'doc_' + Date.now() + Math.random().toString(36).substr(2, 5);
                 this.docs.push({
                     id, name, pages: [], sources: {}, currentIndex: 0, scale: 1.0,
                     history: [], historyIndex: -1
                 });
-                this.switchTab(id);
-                this.updateUndoRedoUI();
+                if (activate) this.switchTab(id);
                 return id;
             },
 

@@ -317,7 +317,8 @@ internal sealed partial class HostWindow : Form
     private System.Threading.CancellationTokenSource startupRequests;
     private System.Threading.SemaphoreSlim startupSlots;
     private string startupStage;
-    private bool startupComplete, startupRetried, startupAssetFailed, preferBundledAssets, splashVisible;
+    private bool startupComplete, startupRetried, startupAssetFailed, splashVisible;
+    private bool preferBundledAssets = System.Environment.GetEnvironmentVariable("ALIOTH_BUNDLED_UI") == "1";
     private CoreWebView2Environment environment;
     private Panel recoveryBar;
     private Button recoveryRetry;
@@ -982,9 +983,14 @@ internal sealed partial class HostWindow : Form
                     bool visible = false;
                     foreach (var screen in Screen.AllScreens)
                     { var overlap = Rectangle.Intersect(screen.WorkingArea, rect); if (overlap.Width >= 100 && overlap.Height >= 60) visible = true; }
+                    bool maximize = placement.ContainsKey("maximized") && placement["maximized"] is bool && (bool)placement["maximized"];
                     if (visible && width >= MinimumSize.Width && height >= MinimumSize.Height && width < 20000 && height < 20000)
-                    { WindowState = FormWindowState.Normal; Bounds = rect; }
-                    if (placement.ContainsKey("maximized") && placement["maximized"] is bool && (bool)placement["maximized"])
+                    {
+                        if (!maximize || Screen.FromRectangle(rect).DeviceName != Screen.FromControl(this).DeviceName)
+                            WindowState = FormWindowState.Normal;
+                        Bounds = rect;
+                    }
+                    if (maximize && WindowState != FormWindowState.Maximized)
                         WindowState = FormWindowState.Maximized;
                 }
             }
