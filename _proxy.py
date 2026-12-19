@@ -507,12 +507,19 @@ def _config_keys(cfg, section):
 
 _KEY_PROVIDERS = ('gemini', 'groq', 'azure', 'fishaudio', 'mistral', 'huggingface', 'openrouter', 'nvidia')
 _KEY_HEALTH = OrderedDict()
+_KEY_CHECKS = {}
+_KEY_CHECKING = set()
+_KEY_SESSION = os.urandom(32)
 _KEY_REPORTS = OrderedDict()
 _KEY_HEALTH_LOCK = threading.Lock()
 
 
+def _key_slot(provider, key):
+    return hashlib.sha256(_KEY_SESSION + _translation_model_identity(provider, key, '')).hexdigest()[:32]
+
+
 def _credential_saved(provider, key, count, duplicate=False):
-    result = {'ok': True, 'count': count, 'duplicate': duplicate}
+    result = {'ok': True, 'count': count, 'duplicate': duplicate, 'slot': _key_slot(provider, key)}
     if provider in ('mistral', 'openrouter', 'nvidia', 'huggingface'):
         # Direct browser requests report only a session reference and an HTTP status.
         ref = result['reportId'] = uuid.uuid4().hex
@@ -528,14 +535,21 @@ def _note_key_status(provider, key, status):
         _publish_key_status(_translation_model_identity(provider, key, ''), status)
 
 
-def _publish_key_status(identity, status):
+def _publish_key_status(identity, status, check=None):
     with _KEY_HEALTH_LOCK:
-        if _KEY_HEALTH.get(identity) == status:
+        if check:
+            previous = _KEY_HEALTH.get(identity)
+            if (status == 'verified' and previous in ('quota', 'billing')
+                    and _KEY_CHECKS.get(identity, {}).get('checkStatus') != previous):
+                status = previous
+            _KEY_CHECKS[identity] = check
+        elif _KEY_HEALTH.get(identity) == status:
             return
         _KEY_HEALTH[identity] = status
         _KEY_HEALTH.move_to_end(identity)
         if len(_KEY_HEALTH) > 512:
-            _KEY_HEALTH.popitem(last=False)
+            expired, _ = _KEY_HEALTH.popitem(last=False)
+            _KEY_CHECKS.pop(expired, None)
     with _CLIENTS_LOCK:
         for events in _EVENT_QUEUES.values():
             events.put({'action': 'credential_status'})
@@ -581,24 +595,113 @@ def _provider_request(request, provider, key, timeout, *, catalogue=False):
             _note_key_status(provider, key, 'ok')
 
 
+def _azure_key_endpoint(cfg, position, key_name):
+    entries = [(name, value.strip()) for name, value in cfg.items('azure')
+               if name.startswith('endpoint') and value.strip()]
+    if position < len(entries):
+        name, endpoint = entries[position]
+        if name in ('endpoint', 'endpoint' + key_name[len('api_key'):]):
+            return endpoint
+    return ''
+
+
+class _NoKeyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _probe_credential(provider, key, endpoint=''):
+    urls = {
+        'gemini': 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        'groq': 'https://api.groq.com/openai/v1/models',
+        'mistral': 'https://api.mistral.ai/v1/models',
+        'huggingface': 'https://huggingface.co/api/whoami-v2',
+        'openrouter': 'https://openrouter.ai/api/v1/key',
+        'fishaudio': 'https://api.fish.audio/wallet/self/api-credit?check_free_credit=true',
+        'nvidia': 'https://integrate.api.nvidia.com/v1/chat/completions',
+    }
+    if not key or not key.isascii() or not key.isprintable():
+        return 'unreadable'
+    headers = {'Accept': 'application/json', 'User-Agent': UA_BROWSER}
+    body = None
+    if provider == 'azure':
+        if not re.fullmatch(r'https://[a-z0-9-]+\.(?:cognitiveservices\.azure\.com|api\.cognitive\.microsoft\.com|services\.ai\.azure\.com)/?', endpoint, re.I | re.ASCII):
+            return 'endpoint'
+        url = endpoint.rstrip('/') + '/documentintelligence/info?api-version=2024-11-30'
+        headers['Ocp-Apim-Subscription-Key'] = key
+    else:
+        url = urls[provider]
+        if provider == 'gemini':
+            headers['x-goog-api-key'] = key
+        else:
+            headers['Authorization'] = 'Bearer ' + key
+        if provider == 'nvidia':
+            headers['Content-Type'] = 'application/json'
+            body = json.dumps({'model': 'meta/llama-3.3-70b-instruct', 'max_tokens': 1,
+                               'messages': [{'role': 'user', 'content': 'OK'}]}).encode()
+    opener = urllib.request.build_opener(_NoKeyRedirect(), urllib.request.HTTPSHandler(context=_SSL_CTX))
+    try:
+        with opener.open(urllib.request.Request(url, data=body, headers=headers), timeout=10) as response:
+            payload = json.loads(response.read(1024 * 1024))
+    except urllib.error.HTTPError as error:
+        with error:
+            if provider == 'gemini' and error.code in (400, 403):
+                detail = error.read(8192).lower()
+                if any(tag in detail for tag in (b'api_key_invalid', b'api key not valid', b'api key expired', b'reported as leaked')):
+                    return 'rejected'
+            return _key_http_status(error.code)
+    except OSError as error:
+        return 'timeout' if isinstance(getattr(error, 'reason', error), TimeoutError) else 'network'
+    except ValueError:
+        return 'response'
+    if not isinstance(payload, dict) or payload.get('error'):
+        return 'response'
+    if provider == 'openrouter':
+        data = payload.get('data')
+        if not isinstance(data, dict) or 'label' not in data:
+            return 'response'
+        if data.get('is_disabled'):
+            return 'rejected'
+        if data.get('limit_remaining') is not None and data['limit_remaining'] <= 0:
+            return 'quota'
+    elif provider == 'fishaudio':
+        if not isinstance(payload.get('credit'), (int, float)):
+            return 'response'
+        if payload['credit'] <= 0 and not payload.get('has_free_credit'):
+            return 'billing'
+    elif provider == 'huggingface':
+        if not payload.get('id') or not payload.get('auth'):
+            return 'response'
+    elif provider == 'azure':
+        if not isinstance(payload.get('customDocumentModels'), dict):
+            return 'response'
+    else:
+        field = {'gemini': 'models', 'nvidia': 'choices'}.get(provider, 'data')
+        if not isinstance(payload.get(field), list) or not payload[field]:
+            return 'response'
+    return 'responded' if provider == 'nvidia' else 'verified'
+
+
 def _secure_credential_status(cfg):
     with _KEY_HEALTH_LOCK:
         health = _KEY_HEALTH.copy()
+        checks = _KEY_CHECKS.copy()
     slots = {provider: [] for provider in _KEY_PROVIDERS}
-    endpoints = [name for name, value in cfg['azure'].items()
-                 if name.startswith('endpoint') and value.strip()] if cfg.has_section('azure') else []
     for provider, rows in slots.items():
         for position, (name, key) in enumerate(_config_key_entries(cfg, provider)):
             suffix = name[len('api_key'):]
             index = int(suffix[1:]) if re.fullmatch(r'_[1-9][0-9]*', suffix) else None
             if not key:
                 status = 'unreadable'
-            elif provider == 'azure' and (position >= len(endpoints) or
-                                          endpoints[position] not in ('endpoint' + suffix, 'endpoint')):
+            elif provider == 'azure' and not _azure_key_endpoint(cfg, position, name):
                 status = 'endpoint'
             else:
                 status = health.get(_translation_model_identity(provider, key, ''), 'unknown')
-            rows.append({'index': index, 'status': status})
+            row = {'index': index, 'status': status}
+            if key and status not in ('endpoint', 'unreadable'):
+                row['slot'] = _key_slot(provider, key)
+                row.update(checks.get(_translation_model_identity(provider, key, ''), {}))
+            rows.append(row)
     return {'providers': {p: bool(rows) for p, rows in slots.items()},
             'counts': {p: len(rows) for p, rows in slots.items()}, 'slots': slots}
 
@@ -3630,6 +3733,10 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 return self._save_config()
             if self.path == '/api/secure-credentials':
                 return self._save_secure_credential()
+            if self.path == '/api/secure-credentials/check':
+                if content_length > 256 or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+                    return self._send_json(400, {'ok': False})
+                return self._check_secure_credential()
             if self.path == '/api/secure-credentials/result':
                 if content_length > 128:
                     return self._send_json(400, {'ok': False})
@@ -3984,6 +4091,42 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(200, {'ok': True, 'path': norm_path})
         except Exception as e:
             return self._send_json(500, {'ok': False, 'error': str(e)})
+
+    def _check_secure_credential(self):
+        try:
+            data = json.loads(self._read_body())
+        except ValueError:
+            return self._send_json(400, {'ok': False})
+        if not isinstance(data, dict) or set(data) != {'provider', 'slot'} or data['provider'] not in _KEY_PROVIDERS:
+            return self._send_json(400, {'ok': False})
+        provider, slot = data['provider'], data['slot']
+        cfg = load_config()
+        for position, (name, key) in enumerate(_config_key_entries(cfg, provider)):
+            if key and _key_slot(provider, key) == slot:
+                break
+        else:
+            return self._send_json(404, {'ok': False})
+        endpoint = _azure_key_endpoint(cfg, position, name) if provider == 'azure' else ''
+        identity = _translation_model_identity(provider, key, '')
+        with _KEY_HEALTH_LOCK:
+            busy = identity in _KEY_CHECKING or len(_KEY_CHECKING) >= 4
+            if not busy:
+                _KEY_CHECKING.add(identity)
+        if busy:
+            return self._send_json(409, {'ok': False})
+        started = time.monotonic()
+        try:
+            try:
+                status = _probe_credential(provider, key, endpoint)
+            except Exception:
+                status = 'response'
+            check = {'checkStatus': status, 'checkedAt': int(time.time() * 1000),
+                     'elapsedMs': round((time.monotonic() - started) * 1000)}
+            _publish_key_status(identity, status, check)
+        finally:
+            with _KEY_HEALTH_LOCK:
+                _KEY_CHECKING.discard(identity)
+        return self._send_json(200, {'ok': True, **check})
 
     def _save_secure_credential(self):
         try:

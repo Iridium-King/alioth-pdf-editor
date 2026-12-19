@@ -1,9 +1,9 @@
 // main.js — Entry point para la aplicación Alioth PDF Editor
-import './version.js?v=3.2.59';
+import './version.js?v=3.2.60';
 import './i18n.js?v=appearance-1';
 import './app.lazy.js?v=3.2.37';
 import './app.ocr.js?v=3.2.44';
-import './app.core.js?v=3.2.59';
+import './app.core.js?v=3.2.60';
 import './app.render.js?v=3.2.58';
 import './app.pdf.js?v=3.2.58';
 import './app.annotations.js?v=3.2.43';
@@ -22,7 +22,7 @@ import './first_run_api_notice.js?v=3.2.44';
 import './about.js?v=3.2.49';
 import './context_menu.js';
 import './menu_position.js';
-import './ai_functions.js?v=3.2.41';
+import './ai_functions.js?v=3.2.60';
 import './color_picker.js';
 import './ai_float_btn.js?v=3.2.46';
 import './zoom_widget.js?v=fit-width-2';

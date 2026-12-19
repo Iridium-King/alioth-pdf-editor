@@ -856,9 +856,11 @@
                                 body: JSON.stringify({ provider: 'gemini', key })
                             });
                             if (!response.ok) throw new Error('No se pudo guardar la clave');
+                            const { slot } = await response.json();
                             this.geminiApiKey = key;
                             localStorage.removeItem('gemini_api_key');
                             await this._refreshSecureKeyStatus?.();
+                            if (slot) this._checkApiKeys?.([{ provider: 'gemini', slot }]);
                         } catch (_) {
                             this.showToast?.('No se pudo guardar la clave API.');
                             return;
@@ -867,7 +869,7 @@
                         const prompt = document.getElementById('api-key-prompt');
                         if (prompt) prompt.remove();
 
-                        this.addAIChatMessage('✅ API Key guardada. ¡Ya puedes usar el Agente IA!', 'ai');
+                        this.addAIChatMessage('Clave guardada. Consulta el resultado de la prueba en Preferencias → API Keys.', 'ai');
                         this.showToast?.('🔑 API Key guardada correctamente');
                     } else {
                         this.showToast?.('⚠️ La API Key parece incorrecta');

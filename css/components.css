@@ -1023,6 +1023,30 @@ body.dark-mode .security-input-group input {
     font-size: 12px;
 }
 
+.pref-key-tools {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.pref-check-key {
+    border: 1px solid #818cf880;
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: #e0e7ff;
+    background: #6366f138;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.pref-check-key:hover:not(:disabled) { background: #6366f16b; }
+.pref-check-key:disabled { opacity: .6; cursor: default; }
+#pref-check-progress:not(:empty) { margin-top: 8px; font-size: 12px; color: #c7d2fe; }
+
 .pref-secure-key-slots {
     display: flex;
     flex-wrap: wrap;
@@ -1039,6 +1063,8 @@ body.dark-mode .security-input-group input {
 
 .pref-secure-key-slots span {
     display: inline-flex;
+    width: 100%;
+    box-sizing: border-box;
     align-items: center;
     gap: 8px;
     padding: 4px 8px;
@@ -1049,15 +1075,25 @@ body.dark-mode .security-input-group input {
     line-height: 18px;
 }
 
+.pref-secure-key-slots span::before {
+    content: '';
+    flex: 0 0 7px;
+    height: 7px;
+    background: currentColor;
+    border-radius: 50%;
+}
+
+.pref-secure-key-slots span > div { flex: 1; min-width: 0; }
+.pref-secure-key-slots small { display: block; color: #cbd5e1; font-size: 10px; }
 .pref-secure-key-slots .key-ok { color: #91e6c2; }
 .pref-secure-key-slots .key-warning {
-    width: 100%;
-    justify-content: space-between;
     color: #ffdb9e;
     background: rgba(245, 158, 11, .12);
 }
 
-.pref-secure-key-slots button {
+.pref-secure-key-slots .key-error { color: #ffacb2; background: #ef444420; }
+
+.pref-secure-key-slots button:not(.pref-check-key) {
     flex-shrink: 0;
     width: 18px;
     height: 18px;
@@ -1072,7 +1108,7 @@ body.dark-mode .security-input-group input {
     transition: color .15s ease, border-color .15s ease, background .15s ease;
 }
 
-.pref-secure-key-slots button:hover {
+.pref-secure-key-slots button:not(.pref-check-key):hover {
     color: #fff;
     border-color: rgba(239, 68, 68, 0.7);
     background: rgba(239, 68, 68, 0.14);

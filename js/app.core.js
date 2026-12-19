@@ -9,6 +9,7 @@ const keyProviders = {
     huggingface: 'HuggingFace', openrouter: 'OpenRouter', nvidia: 'NVIDIA NIM', fishaudio: 'BigFish (Fish Audio)'
 };
 const keyStatusLabels = {
+    verified: 'Acceso confirmado', responded: 'El modelo respondió',
     unknown: 'Sin comprobar', ok: 'Último uso correcto', rejected: 'Clave rechazada. Revisa o sustituye la clave.',
     denied: 'Acceso denegado. Revisa los permisos.', billing: 'Revisa el saldo o la facturación.',
     quota: 'Límite de uso alcanzado. Revisa la cuota.', timeout: 'Tiempo de espera agotado.',
@@ -16,6 +17,8 @@ const keyStatusLabels = {
     request: 'Solicitud rechazada.', response: 'Respuesta no válida.',
     unreadable: 'No se pudo leer la clave. Vuelve a guardarla.', endpoint: 'Revisa el endpoint asociado a esta clave.'
 };
+const keySuccess = new Set(['verified', 'responded', 'ok']);
+const checkingKeys = new Set();
 
 // Diagnóstico temporal para zoom y edición real. El marcador permite confirmar
 // desde consola que la ventana cargó exactamente esta revisión de los scripts.
@@ -2870,7 +2873,7 @@ _result
                         if (!event.data) return;
                         try {
                             const data = JSON.parse(event.data);
-                            if (data.action === 'credential_status' && document.getElementById('preferences-modal')?.style.display === 'flex') {
+                            if (data.action === 'credential_status' && !checkingKeys.size && document.getElementById('preferences-modal')?.style.display === 'flex') {
                                 this._refreshSecureKeyStatus();
                             }
                             if (data.action === 'reload') {
@@ -3185,8 +3188,61 @@ _result
                 this._refreshSecureKeyStatus();
             },
 
+            checkAllApiKeys: function () {
+                const entries = Object.entries(this._secureKeyStatus?.slots || {});
+                return this._checkApiKeys(entries.flatMap(([provider, rows]) => rows.map(({ slot }) => ({ provider, slot }))));
+            },
+
+            _checkApiKeys: async function (targets) {
+                if (!window.aliothLegal?.isAiEnabled(localStorage)) {
+                    this.showToast('Activa la IA para comprobar las claves.');
+                    return;
+                }
+                const queue = targets.filter(({ slot }) => {
+                    if (!slot || checkingKeys.has(slot)) return false;
+                    checkingKeys.add(slot);
+                    return true;
+                });
+                if (!queue.length) return;
+                const progress = document.getElementById('pref-check-progress');
+                const all = document.getElementById('pref-check-all');
+                all.disabled = true;
+                const total = queue.length;
+                let completed = 0, failed = 0;
+                const update = () => {
+                    progress.textContent = `Comprobando claves · ${completed} de ${total}`;
+                };
+                update();
+                for (const [provider, rows] of Object.entries(this._secureKeyStatus?.slots || {})) {
+                    if (rows.some(row => checkingKeys.has(row.slot))) this._renderSecureKeySlots(provider, rows);
+                }
+                const worker = async () => {
+                    while (queue.length) {
+                        const target = queue.shift();
+                        try {
+                            const response = await fetch('/api/secure-credentials/check', {
+                                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(target), signal: AbortSignal.timeout(15000)
+                            });
+                            if (!response.ok || !(await response.json()).ok) failed++;
+                        } catch (_) {
+                            failed++;
+                        } finally {
+                            checkingKeys.delete(target.slot);
+                            completed++;
+                            update();
+                        }
+                    }
+                };
+                await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
+                await this._refreshSecureKeyStatus();
+                progress.textContent = failed ? `Sin resultado en ${failed} de ${total}. Vuelve a probar.` :
+                    (total === 1 ? 'Comprobación terminada.' : `${total} claves comprobadas.`);
+            },
+
             _refreshSecureKeyStatus: async function () {
                 const request = this._keyStatusRequest = (this._keyStatusRequest || 0) + 1;
+                const all = document.getElementById('pref-check-all');
                 const showNotice = (text, message) => {
                     const badge = document.getElementById('pref-key-badge');
                     badge.textContent = text;
@@ -3201,6 +3257,7 @@ _result
                     if (!data?.providers || !data.slots) throw new Error();
                     this._secureKeyStatus = data;
                     window.AliothSecureKeys = data.providers;
+                    all.disabled = !!checkingKeys.size || !Object.values(data.slots).some(rows => rows.some(row => row.slot));
                     let count = 0;
                     const affected = [];
                     for (const [provider, name] of Object.entries(keyProviders)) {
@@ -3213,6 +3270,7 @@ _result
                     showNotice(count ? String(count) : '', message);
                 } catch (_) {
                     if (request !== this._keyStatusRequest) return;
+                    all.disabled = true;
                     showNotice('!', 'No se pudo consultar el estado de las claves. Vuelve a abrir API Keys para reintentar.');
                     document.querySelectorAll('.pref-secure-key-slots').forEach(el => el.replaceChildren());
                 }
@@ -3230,16 +3288,38 @@ _result
                 }
                 let issues = 0;
                 slots.replaceChildren();
-                for (const { index, status } of rows) {
-                    const issue = status !== 'ok' && status !== 'unknown';
+                for (const { index, status, slot, checkedAt, elapsedMs, checkStatus } of rows) {
+                    const issue = !keySuccess.has(status) && status !== 'unknown';
+                    const busy = checkingKeys.has(slot);
                     if (issue) issues++;
                     const row = document.createElement('span');
                     const label = index == null ? 'Clave principal' : `Clave ${index}`;
-                    row.className = issue ? 'key-warning' : status === 'ok' ? 'key-ok' : '';
-                    row.textContent = `${label} · ${keyStatusLabels[status] || 'Estado no disponible'}`;
+                    const hardError = ['rejected', 'denied', 'unreadable', 'endpoint'].includes(status);
+                    row.className = issue ? 'key-warning' + (hardError ? ' key-error' : '') : keySuccess.has(status) ? 'key-ok' : '';
+                    const info = document.createElement('div');
+                    info.textContent = `${label} · ${keyStatusLabels[status] || 'Estado no disponible'}`;
+                    if (checkedAt) {
+                        const meta = document.createElement('small');
+                        const date = new Date(checkedAt).toLocaleString('es-MX');
+                        const result = checkStatus !== status ? keyStatusLabels[checkStatus] : 'Prueba';
+                        meta.textContent = `${result} · ${elapsedMs} ms · ${date}`;
+                        info.append(meta);
+                    }
+                    row.append(info);
+                    if (slot) {
+                        const test = document.createElement('button');
+                        test.type = 'button';
+                        test.className = 'pref-check-key';
+                        test.disabled = busy;
+                        test.textContent = busy ? 'Probando…' : 'Probar clave';
+                        test.setAttribute('aria-label', `Probar ${label.toLowerCase()} de ${keyProviders[provider]}`);
+                        test.onclick = () => this._checkApiKeys([{ provider, slot }]);
+                        row.append(test);
+                    }
                     if (Number.isSafeInteger(index) && index > 0) {
                         const remove = document.createElement('button');
                         remove.type = 'button';
+                        remove.disabled = busy;
                         remove.title = `Eliminar clave ${index} de ${keyProviders[provider]}`;
                         remove.setAttribute('aria-label', remove.title);
                         remove.textContent = '×';
@@ -3256,7 +3336,7 @@ _result
                     card.querySelector('.pref-key-card-header')?.append(toggle);
                 }
                 if (!card.dataset.keysCollapseSet) {
-                    card.dataset.keysCollapsed = rows.length > 1 ? 'true' : 'false';
+                    card.dataset.keysCollapsed = 'false';
                     card.dataset.keysCollapseSet = 'true';
                 }
                 this._applyApiKeyCardState(card, toggle);
@@ -3345,13 +3425,16 @@ _result
                 }
 
                 delete this[provider + 'ReportId'];
+                let slot;
                 try {
                     const response = await fetch('/api/secure-credentials', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ provider, key, endpoint })
                     });
                     if (!response.ok) throw new Error('No se pudo guardar la clave de forma segura.');
-                    const { reportId } = await response.json();
+                    const saved = await response.json();
+                    slot = saved.slot;
+                    const { reportId } = saved;
                     if (reportId && this[provider + 'ApiKey'] === key) this[provider + 'ReportId'] = reportId;
                     localStorage.removeItem(provider + '_api_key');
                     if (provider === 'azure') { localStorage.removeItem('azure_api_key'); localStorage.removeItem('azure_endpoint'); }
@@ -3366,6 +3449,7 @@ _result
                 await this._refreshSecureKeyStatus();
                 this._updateApiKeyButtonState(provider);
                 this.showToast(`✅ Clave de API de ${name} guardada.`);
+                if (slot) await this._checkApiKeys([{ provider, slot }]);
             },
 
             deleteIndividualKey: async function (provider, index = null) {
