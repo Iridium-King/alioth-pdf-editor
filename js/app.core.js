@@ -9,7 +9,8 @@ const keyProviders = {
     huggingface: 'HuggingFace', openrouter: 'OpenRouter', nvidia: 'NVIDIA NIM', fishaudio: 'BigFish (Fish Audio)'
 };
 const keyStatusLabels = {
-    verified: 'Acceso confirmado', responded: 'El modelo respondió',
+    verified: 'Acceso confirmado', responded: 'Respuesta verificada',
+    catalog: 'Catálogo accesible · clave sin confirmar', unexpected: 'El modelo respondió con un resultado inesperado.',
     unknown: 'Sin comprobar', ok: 'Último uso correcto', rejected: 'Clave rechazada. Revisa o sustituye la clave.',
     denied: 'Acceso denegado. Revisa los permisos.', billing: 'Revisa el saldo o la facturación.',
     quota: 'Límite de uso alcanzado. Revisa la cuota.', timeout: 'Tiempo de espera agotado.',
@@ -19,6 +20,8 @@ const keyStatusLabels = {
 };
 const keySuccess = new Set(['verified', 'responded', 'ok']);
 const checkingKeys = new Set();
+const expandedModels = new Set();
+const taskLabels = { chat: 'Chat', translation: 'Traducción', vision: 'Visión' };
 
 // Diagnóstico temporal para zoom y edición real. El marcador permite confirmar
 // desde consola que la ventana cargó exactamente esta revisión de los scripts.
@@ -3210,7 +3213,7 @@ _result
                 const total = queue.length;
                 let completed = 0, failed = 0;
                 const update = () => {
-                    progress.textContent = `Comprobando claves · ${completed} de ${total}`;
+                    progress.textContent = targets[0]?.task ? 'Probando respuesta…' : `Comprobando claves · ${completed} de ${total}`;
                 };
                 update();
                 for (const [provider, rows] of Object.entries(this._secureKeyStatus?.slots || {})) {
@@ -3222,7 +3225,7 @@ _result
                         try {
                             const response = await fetch('/api/secure-credentials/check', {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify(target), signal: AbortSignal.timeout(15000)
+                                body: JSON.stringify(target), signal: AbortSignal.timeout(target.task ? 23000 : 15000)
                             });
                             if (!response.ok || !(await response.json()).ok) failed++;
                         } catch (_) {
@@ -3288,8 +3291,12 @@ _result
                 }
                 let issues = 0;
                 slots.replaceChildren();
-                for (const { index, status, slot, checkedAt, elapsedMs, checkStatus } of rows) {
-                    const issue = !keySuccess.has(status) && status !== 'unknown';
+                for (const { index, status, slot, checkedAt, elapsedMs, models, tests, task, access } of rows) {
+                    const functions = Object.entries(models || {});
+                    const missing = functions.filter(([, data]) => !data.model).length;
+                    const warnings = functions.some(([name, data]) => data.warning || data.previous ||
+                        (tests?.[name]?.model === data.model && tests[name].status !== 'responded'));
+                    const issue = (!keySuccess.has(status) && status !== 'unknown' && status !== 'catalog') || missing > 0 || warnings;
                     const busy = checkingKeys.has(slot);
                     if (issue) issues++;
                     const row = document.createElement('span');
@@ -3298,10 +3305,14 @@ _result
                     row.className = issue ? 'key-warning' + (hardError ? ' key-error' : '') : keySuccess.has(status) ? 'key-ok' : '';
                     const info = document.createElement('div');
                     info.textContent = `${label} · ${keyStatusLabels[status] || 'Estado no disponible'}`;
+                    if (access === 'verified' && functions.length && !hardError && status !== 'verified') {
+                        info.textContent = `${label} · Acceso confirmado · ${keyStatusLabels[status]}`;
+                    }
+                    if (missing) info.textContent += missing === functions.length ? ' · Sin modelos disponibles' : ' · Funciones limitadas';
                     if (checkedAt) {
                         const meta = document.createElement('small');
                         const date = new Date(checkedAt).toLocaleString('es-MX');
-                        const result = checkStatus !== status ? keyStatusLabels[checkStatus] : 'Prueba';
+                        const result = task ? taskLabels[task] : functions.length ? 'Catálogo' : 'Comprobación';
                         meta.textContent = `${result} · ${elapsedMs} ms · ${date}`;
                         info.append(meta);
                     }
@@ -3315,6 +3326,53 @@ _result
                         test.setAttribute('aria-label', `Probar ${label.toLowerCase()} de ${keyProviders[provider]}`);
                         test.onclick = () => this._checkApiKeys([{ provider, slot }]);
                         row.append(test);
+                    }
+                    if (functions.length) {
+                        const panel = document.createElement('details');
+                        panel.className = 'pref-models';
+                        panel.open = expandedModels.has(slot);
+                        panel.ontoggle = () => {
+                            if (panel.isConnected) panel.open ? expandedModels.add(slot) : expandedModels.delete(slot);
+                        };
+                        const summary = document.createElement('summary');
+                        summary.textContent = `Modelos por función · ${functions.length - missing}/${functions.length} disponibles${warnings ? ' · Revisar' : ''}`;
+                        panel.append(summary);
+                        for (const [name, data] of functions) {
+                            const entry = document.createElement('div');
+                            const detail = document.createElement('div');
+                            const selected = data.model || (data.waiting ? 'En espera por errores recientes' : 'Sin modelo compatible');
+                            detail.textContent = taskLabels[name] + ' · ' + selected;
+                            const note = text => {
+                                const line = document.createElement('small');
+                                line.textContent = text;
+                                detail.append(line);
+                            };
+                            if (data.previous) note((data.model ? 'Sustituye a ' : 'No disponible · ') + data.previous);
+                            if (data.warning) note(data.warning);
+                            if (data.backup) note('Alternativa · ' + data.backup);
+                            const test = tests?.[name];
+                            if (test) {
+                                const prior = test.model !== data.model ? ` (${test.model})` : '';
+                                note(`${keyStatusLabels[test.status]}${prior} · ${test.elapsedMs} ms · ${new Date(test.checkedAt).toLocaleTimeString('es-MX')}`);
+                                detail.className = test.status === 'responded' && !prior ? 'key-ok' : 'model-notice';
+                            } else if (data.model) note('Catálogo · sin prueba de respuesta');
+                            entry.append(detail);
+                            if (data.model && slot && !hardError) {
+                                const run = document.createElement('button');
+                                run.type = 'button';
+                                run.className = 'pref-check-key';
+                                run.disabled = busy;
+                                run.textContent = 'Probar respuesta';
+                                run.setAttribute('aria-label', `Probar ${taskLabels[name]} con ${data.model}. Puede consumir cuota.`);
+                                run.onclick = () => this._checkApiKeys([{ provider, slot, task: name }]);
+                                entry.append(run);
+                            }
+                            panel.append(entry);
+                        }
+                        const notice = document.createElement('small');
+                        notice.textContent = 'Probar respuesta envía un ejemplo sintético y puede consumir cuota.';
+                        panel.append(notice);
+                        row.append(panel);
                     }
                     if (Number.isSafeInteger(index) && index > 0) {
                         const remove = document.createElement('button');

@@ -2814,91 +2814,23 @@ Reglas:
                 return keys;
             })(),
 
-            // Modelos Groq en orden de preferencia
-            _groqModels: [
-                'llama-3.3-70b-versatile',
-                'llama-3.1-8b-instant',
-                'gemma2-9b-it'
-            ],
-
-            // Llama a Groq con fallback entre keys y modelos; si todo falla usa Gemini
             _callGroqWithFallback: async function (messages, maxTokens = 1000) {
-                const keys = this._groqKeys;
-                const models = this._groqModels;
-
-                for (const key of keys) {
-                    let keyFailed = false;
-                    for (const model of models) {
-                        try {
-                            const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-                                body: JSON.stringify({ model, max_tokens: maxTokens, messages })
-                            });
-                            if (resp.status === 401 || resp.status === 403) { keyFailed = true; break; } // key inválida → siguiente key
-                            if (!resp.ok) continue; // otro error → siguiente modelo
-                            const data = await resp.json();
-                            const content = data.choices?.[0]?.message?.content;
-                            if (content) { console.log(`✅ Groq OK: ${model}`); return content; }
-                        } catch(e) { console.warn(`⚠️ Groq ${model} falló:`, e.message); }
-                    }
-                    if (keyFailed) continue;
-                }
-
-                // Fallback: OpenRouter (OpenAI-compatible)
-                if (this.openrouterApiKey) {
+                for (const provider of ['groq', 'openrouter', 'nvidia', 'huggingface']) {
+                    const key = this[provider + 'ApiKey'] || (provider === 'groq' && this._groqKeys?.[0]);
+                    if (!key && !window.AliothSecureKeys?.[provider]) continue;
                     try {
-                        console.log('⚠️ Intentando OpenRouter como fallback...');
-                        const orResp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                        const response = await fetch('/api/ai/completions/' + provider, {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.openrouterApiKey },
-                            body: JSON.stringify({ model: 'meta-llama/llama-3.3-70b-instruct', max_tokens: maxTokens, messages })
+                            headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
+                            body: JSON.stringify({ messages, max_tokens: maxTokens })
                         });
-                        if (orResp.ok) {
-                            const orData = await orResp.json();
-                            const orContent = orData.choices?.[0]?.message?.content;
-                            if (orContent) { console.log('✅ OpenRouter fallback OK'); return orContent; }
+                        if (response.ok) {
+                            const content = (await response.json()).choices?.[0]?.message?.content;
+                            if (content) return content;
                         }
-                    } catch(e) { console.warn('⚠️ OpenRouter fallback falló:', e.message); }
+                    } catch (_) { /* Siguiente proveedor configurado */ }
                 }
-
-                // Fallback: NVIDIA NIM (OpenAI-compatible)
-                if (this.nvidiaApiKey) {
-                    try {
-                        console.log('⚠️ Intentando NVIDIA NIM como fallback...');
-                        const nvResp = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.nvidiaApiKey },
-                            body: JSON.stringify({ model: 'meta/llama-3.3-70b-instruct', max_tokens: maxTokens, messages })
-                        });
-                        if (nvResp.ok) {
-                            const nvData = await nvResp.json();
-                            const nvContent = nvData.choices?.[0]?.message?.content;
-                            if (nvContent) { console.log('✅ NVIDIA NIM fallback OK'); return nvContent; }
-                        }
-                    } catch(e) { console.warn('⚠️ NVIDIA NIM fallback falló:', e.message); }
-                }
-
-                // Fallback: HuggingFace Inference API
-                if (this.huggingfaceApiKey) {
-                    try {
-                        console.log('⚠️ Intentando HuggingFace como fallback...');
-                        const hfResp = await fetch('https://api-inference.huggingface.co/models/meta-llama/Llama-3.1-8B-Instruct/v1/chat/completions', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.huggingfaceApiKey },
-                            body: JSON.stringify({ max_tokens: maxTokens, messages })
-                        });
-                        if (hfResp.ok) {
-                            const hfData = await hfResp.json();
-                            const hfContent = hfData.choices?.[0]?.message?.content;
-                            if (hfContent) { console.log('✅ HuggingFace fallback OK'); return hfContent; }
-                        }
-                    } catch(e) { console.warn('⚠️ HuggingFace fallback falló:', e.message); }
-                }
-
-                // Fallback final: Gemini
-                console.warn('⚠️ Todos los intentos fallaron. Usando Gemini como fallback...');
-                const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${this.geminiApiKey}`;
+                const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/auto:generateContent?key=${this.geminiApiKey}`;
                 const userMsg = messages.find(m => m.role === 'user')?.content || '';
                 const gresp = await fetch(geminiUrl, {
                     method: 'POST',
@@ -3166,9 +3098,8 @@ Reglas:
                         allExtractedText = allExtractedText.substring(0, 20000) + '\n\n[... texto truncado por límite de API ...]';
                     }
 
-                    // Llamar a Gemini API - gemini-3.6-flash
                     const response = await fetch(
-                        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${this.geminiApiKey}`,
+                        `https://generativelanguage.googleapis.com/v1beta/models/auto:generateContent?key=${this.geminiApiKey}`,
                         {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
@@ -3793,7 +3724,7 @@ Reglas:
 
                     const callGemini = async (parts, maxTokens = 512, temp = 0.1) => {
                         const res = await fetch(
-                            `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${this.geminiApiKey}`,
+                            `https://generativelanguage.googleapis.com/v1beta/models/auto:generateContent?key=${this.geminiApiKey}`,
                             { method: 'POST', headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature: temp, maxOutputTokens: maxTokens } }) }
                         );

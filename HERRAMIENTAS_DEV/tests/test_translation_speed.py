@@ -124,7 +124,7 @@ class TranslationSpeedTests(unittest.TestCase):
         self.enterContext(patch.object(proxy.time, 'monotonic', side_effect=lambda: self.now))
         for name in ('_TRANSLATION_PROVIDER_COOLDOWNS', '_TRANSLATION_PROVIDER_RATE_LIMITS',
                      '_TRANSLATION_PROVIDER_QUOTA_STRIKES', '_TRANSLATION_PROVIDER_PROBES',
-                     '_TRANSLATION_MODEL_STATES', '_TRANSLATION_CREDENTIAL_STATES', '_GEMINI_MODEL_CACHE'):
+                     '_TRANSLATION_MODEL_STATES', '_TRANSLATION_CREDENTIAL_STATES', '_MODEL_CATALOGUES'):
             self.enterContext(patch.object(proxy, name, {}))
         self.enterContext(patch.object(proxy, '_TRANSLATION_PROVIDER_PREFERENCE', None))
         self.enterContext(patch.object(proxy, 'GEMINI_KEYS', ['test-gemini']))
@@ -139,7 +139,7 @@ class TranslationSpeedTests(unittest.TestCase):
 
     def compatible(self, provider, *args, **kwargs):
         self.calls.append(provider)
-        return ('[]', provider, provider + '-test') if kwargs.get('budget') else ('[]', provider)
+        return '[]', provider, provider + '-test'
 
     def google(self, *args, **kwargs):
         self.calls.append('gemini')

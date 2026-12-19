@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.60';
+const ALIOTH_VERSION = '3.2.61';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.61',
+        date: '2026-12-19',
+        items: [{ type: 'improve', text: 'Consulta los modelos disponibles por clave para chat, traducción y visión. Puedes probar su respuesta y ver qué alternativa sustituye a un modelo retirado.' }]
+    },
     {
         version: '3.2.60',
         date: '2026-12-19',

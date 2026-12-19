@@ -96,7 +96,7 @@
     <link rel="preload" href="fonts/standard_fonts/ARIALNB.TTF" as="font" type="font/ttf" crossorigin>
     <link rel="stylesheet" href="css/fonts.css?v=3.2.29">
     <link rel="stylesheet" href="css/app.css?v=appearance-2">
-    <link rel="stylesheet" href="css/components.css?v=3.2.60">
+    <link rel="stylesheet" href="css/components.css?v=3.2.61">
     <link rel="stylesheet" href="css/app.chrome.css?v=appearance-2">
     <style>
         /* Zoom bajo paneles en h-layout — paneles tienen z-index:9999 */
@@ -124,7 +124,7 @@
          PROXY INTERCEPTOR - Redirige llamadas AI a servidor local
          Activo solo cuando se ejecuta desde localhost (proxy Python)
          ============================================================ -->
-    <script src="js/init.js?v=3.2.60"></script>
+    <script src="js/init.js?v=3.2.61"></script>
 
     <!-- ============================================================
          PYTHON ENGINE - Bridge & Gestor (Pyodide carga On-Demand)
@@ -3061,7 +3061,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
                             <h4>Claves de API</h4>
                             <button type="button" id="pref-check-all" class="pref-check-key" disabled onclick="app.checkAllApiKeys()">Comprobar todas</button>
                         </div>
-                        <p>Al guardar, se comprueba el acceso sin enviar documentos. NVIDIA usa una consulta mínima que puede consumir cuota. Los resultados duran esta sesión.</p>
+                        <p>Al guardar se comprueban el acceso y los modelos disponibles, sin enviar documentos ni generar contenido. Solo «Probar respuesta» puede consumir cuota. Los resultados duran esta sesión.</p>
                         <div id="pref-check-progress" role="status"></div>
                         <div id="pref-key-notice" role="status"></div>
                     </div>
@@ -3231,7 +3231,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
                                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
                                     <div>
                                         <h5 style="margin:0; font-size:13px; color:#fff;">NVIDIA NIM API Key</h5>
-                                        <small style="color:#94a3b8;">Probar o guardar usa una consulta con hasta 1 token de salida.</small>
+                                        <small style="color:#94a3b8;">Usa «Probar respuesta» para confirmar el acceso al modelo.</small>
                                     </div>
                                 </div>
                                 <a href="https://build.nvidia.com/" target="_blank" class="pref-key-link">Obtener Key ↗</a>
@@ -5338,7 +5338,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
         <script>window.i18n.setLanguage(window.i18n.getCurrentLanguage());</script>
-    <script type="module" src="js/main.js?v=3.2.60"></script>
+    <script type="module" src="js/main.js?v=3.2.61"></script>
     <!-- MODAL PROPIEDADES CAMPO -->
     <div id="properties-modal"
         style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.54); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(4px);">

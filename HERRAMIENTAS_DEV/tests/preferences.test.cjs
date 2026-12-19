@@ -6,6 +6,34 @@ const vm = require('node:vm');
 const { loadAppModules } = require('./helpers/document-harness.cjs');
 const root = path.resolve(__dirname, '../..');
 
+test('a verified API key can have unavailable models and generation requires a separate click', () => {
+  const { app, documentObject } = loadAppModules(['js/app.core.js']);
+  const element = () => ({ children: [], append(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; }, setAttribute() {} });
+  const slots = element(), toggle = element(), calls = [];
+  const card = { dataset: {}, querySelectorAll: () => [],
+    querySelector: name => name === '.pref-secure-key-slots' ? slots : toggle };
+  documentObject.getElementById = () => ({ closest: () => card });
+  documentObject.createElement = element;
+  app._checkApiKeys = targets => calls.push(...targets);
+  const row = { slot: 'slot-a', status: 'verified', models: { chat: { model: '' }, vision: { model: '' } } };
+  const render = () => app._renderSecureKeySlots('gemini', [row]);
+  assert.equal(render(), 1);
+  assert.match(slots.children[0].className, /key-warning/);
+  assert.match(slots.children[0].children[0].textContent, /Sin modelos disponibles/);
+  row.models.chat.model = 'gemini-4-neon';
+  assert.equal(render(), 1);
+  const panel = slots.children[0].children.find(item => item.className === 'pref-models');
+  assert.match(panel.children[0].textContent, /1\/2/);
+  assert.equal(panel.children[2].children.length, 1);
+  app._secureKeyStatus = { slots: { gemini: [row] } };
+  app.checkAllApiKeys();
+  panel.children[1].children[1].onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { provider: 'gemini', slot: 'slot-a' }, { provider: 'gemini', slot: 'slot-a', task: 'chat' }
+  ]);
+});
+
 function storageFixture(initial = {}) {
   class Storage {
     getItem(key) { return Object.hasOwn(this, key) ? String(this[key]) : null; }

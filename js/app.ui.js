@@ -8372,7 +8372,7 @@ ${rulesPrompt}
                             await new Promise(r => setTimeout(r, delay));
                         }
 
-                        lastResp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=' + apiKey, {
+                        lastResp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/auto:generateContent?key=' + apiKey, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
@@ -8387,15 +8387,14 @@ ${rulesPrompt}
 
                     if (lastResp.status === 429 || !lastResp.ok) {
                         const reason = lastResp.status === 429 ? '429 rate limit' : `error ${lastResp.status}`;
-                        // Fallback 1: Mistral (tiene visión)
-                        const mistralKey = localStorage.getItem('mistral_api_key') || '';
-                        if (mistralKey) {
+                        const mistralKey = app.mistralApiKey || localStorage.getItem('mistral_api_key') || '';
+                        if (mistralKey || window.AliothSecureKeys?.mistral) {
                             console.warn('[DEX] Probando otro servicio de IA:', reason);
                             try {
-                                const mistralResp = await fetch('https://api.mistral.ai/v1/chat/completions', {
+                                const mistralResp = await fetch('/api/ai/completions/mistral', {
                                     method: 'POST',
-                                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + mistralKey },
-                                    body: JSON.stringify({ model: 'mistral-small-latest', messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
+                                    headers: { 'Content-Type': 'application/json', ...(mistralKey ? { Authorization: 'Bearer ' + mistralKey } : {}) },
+                                    body: JSON.stringify({ messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
                                 });
                                 if (mistralResp.ok) {
                                     const mistralData = await mistralResp.json();
@@ -8422,7 +8421,7 @@ ${rulesPrompt}
                             const groqResp = await fetch(PROXY_BASE_G + '/groq/openai/v1/chat/completions', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json', ...(groqKey ? { 'Authorization': 'Bearer ' + groqKey } : {}) },
-                                body: JSON.stringify({ model: 'llama-3.3-70b-versatile', messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
+                                body: JSON.stringify({ messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
                             });
                             if (groqResp.ok) {
                                 const groqData = await groqResp.json();

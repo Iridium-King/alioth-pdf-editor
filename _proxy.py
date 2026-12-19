@@ -9,6 +9,7 @@ from contextlib import contextmanager
 _proxy_module_dir = os.path.dirname(os.path.abspath(__file__))
 if _proxy_module_dir not in sys.path:
     sys.path.insert(0, _proxy_module_dir)
+import _ai_models as ai_models
 from _native_file_dialog import DialogBusyError, NativeFileDialog
 from _native_save import NativeSaveStore
 from _transfer_store import TransferStore
@@ -539,9 +540,20 @@ def _publish_key_status(identity, status, check=None):
     with _KEY_HEALTH_LOCK:
         if check:
             previous = _KEY_HEALTH.get(identity)
-            if (status == 'verified' and previous in ('quota', 'billing')
-                    and _KEY_CHECKS.get(identity, {}).get('checkStatus') != previous):
+            last = _KEY_CHECKS.get(identity, {})
+            if status in ('verified', 'catalog', 'responded', 'ok', 'unexpected'):
+                check['access'] = 'catalog' if status == 'catalog' else 'verified'
+            elif check.get('task') and status not in ('denied', 'rejected') and last.get('access'):
+                check['access'] = last['access']
+            if status in ('verified', 'catalog') and previous in ('quota', 'billing', 'resource', 'response', 'unexpected') and (
+                    last.get('checkStatus') != previous or last.get('task') or last.get('tests')):
                 status = previous
+            if last.get('tests'):
+                check['tests'] = dict(last['tests'])
+            if check.get('task'):
+                check.setdefault('tests', {})[check['task']] = {
+                    'model': check.pop('testedModel', ''), 'status': check['checkStatus'],
+                    'elapsedMs': check['elapsedMs'], 'checkedAt': check['checkedAt']}
             _KEY_CHECKS[identity] = check
         elif _KEY_HEALTH.get(identity) == status:
             return
@@ -610,76 +622,212 @@ class _NoKeyRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _probe_credential(provider, key, endpoint=''):
+_MODEL_CATALOGUES = OrderedDict()
+
+
+def _cached_models(provider, key):
+    with _KEY_HEALTH_LOCK:
+        return _MODEL_CATALOGUES.get(_translation_model_identity(provider, key, ''))
+
+
+def _cache_models(provider, key, items):
+    field = 'name' if provider == 'gemini' else 'id'
+    groups, notices = ai_models.select(provider, (item for item in items if isinstance(item, dict)
+                                                and key not in str(item.get(field))))
+    identity = _translation_model_identity(provider, key, '')
+    with _KEY_HEALTH_LOCK:
+        old = _MODEL_CATALOGUES.get(identity)
+        previous = dict(old[3]) if old else {}
+        for task, models in groups.items():
+            before = old[1][task] if old else []
+            if not old and models and provider == 'gemini':
+                before = [name for name, replacement in ai_models.SUPERSEDED.items()
+                          if name in notices and replacement == models[0]]
+            if before and before[0] not in models:
+                previous[task] = before[0]
+            elif models and models[0] == previous.get(task):
+                previous.pop(task, None)
+        _MODEL_CATALOGUES[identity] = (time.monotonic() + 900, groups, notices, previous)
+        _MODEL_CATALOGUES.move_to_end(identity)
+        if len(_MODEL_CATALOGUES) > 256:
+            _MODEL_CATALOGUES.popitem(last=False)
+    return groups
+
+
+def _catalogue_items(provider, key, timeout, opener=None, budget=None):
+    headers = {'User-Agent': UA_BROWSER, 'Accept': 'application/json'}
+    url = ai_models.BASE[provider] + '/models'
+    if provider == 'gemini':
+        headers['x-goog-api-key'] = key
+        url += '?pageSize=1000'
+    else:
+        headers['Authorization'] = 'Bearer ' + key
+    items, tokens = [], set()
+    deadline = time.monotonic() + timeout
+    page = url
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        request = urllib.request.Request(page, headers=headers)
+        if budget:
+            payload = budget.read_json(request, budget.timeout(remaining), provider, operation='list_models', credential=key)
+        else:
+            stream = opener.open(request, timeout=remaining) if opener else _provider_request(
+                request, provider, key, remaining, catalogue=True)
+            with stream as response:
+                payload = json.loads(response.read(8 * 1024 * 1024))
+        field = 'models' if provider == 'gemini' else 'data'
+        if not isinstance(payload, dict) or payload.get('error') or not isinstance(payload.get(field), list):
+            raise ValueError('Catálogo no válido')
+        items.extend(payload[field])
+        token = payload.get('nextPageToken') if provider == 'gemini' else None
+        if not token:
+            return items
+        if not isinstance(token, str) or token in tokens or len(tokens) >= 9 or len(token) > 4096:
+            raise ValueError('Catálogo incompleto')
+        tokens.add(token)
+        page = url + '&' + urllib.parse.urlencode({'pageToken': token})
+
+
+def _available_models(provider, key, task, timeout=10, budget=None):
+    cached = _cached_models(provider, key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1][task]
+    try:
+        items = _catalogue_items(provider, key, timeout, budget=budget)
+        return _cache_models(provider, key, items)[task]
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        if budget:
+            budget.record_failure(exc)
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+            if exc.code in (401, 402, 403):
+                return []
+        if cached and cached[0] + 2700 > time.monotonic():
+            return cached[1][task]
+        return list(ai_models.VISION[provider] if task == 'vision' else ai_models.DEFAULTS[provider])
+
+
+def _model_diagnostics(provider, key):
+    cached = _cached_models(provider, key)
+    if not cached:
+        return {}
+    _, groups, notices, previous = cached
+    result = {}
+    for task, candidates in groups.items():
+        if task == 'translation':
+            candidates = _order_translation_models(provider, key, candidates)
+        available = [model for model in candidates if not _translation_model_wait(provider, key, model)[0]]
+        model = available[0] if available else ''
+        prior = candidates[0] if candidates and candidates[0] != model else previous.get(task, '')
+        warning = notices.get(model, '')
+        if prior and prior in notices:
+            warning = ' · '.join(filter(None, (prior + ' · ' + notices[prior], warning)))
+        result[task] = {'model': model, 'backup': available[1] if len(available) > 1 else '',
+                        'previous': prior, 'warning': warning,
+                        'waiting': bool(candidates and not available)}
+    return result
+
+
+def _probe_model(opener, provider, key, task, model):
+    prompts = {'chat': 'Responde solo OK.', 'translation': 'Traduce hello al español. Solo una palabra.',
+               'vision': '¿De qué color es la imagen? Responde con una palabra en español.'}
+    prompt = prompts[task]
+    image = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAcElEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3M7QGp3PDiCKMcygAAAABJRU5ErkJggg=='
+    headers = {'Content-Type': 'application/json', 'User-Agent': UA_BROWSER}
+    if provider == 'gemini':
+        url = ai_models.BASE[provider] + '/models/' + model + ':generateContent'
+        headers['x-goog-api-key'] = key
+        parts = [{'text': prompt}]
+        if task == 'vision':
+            parts.append({'inline_data': {'mime_type': 'image/png', 'data': image}})
+        body = {'contents': [{'parts': parts}], 'generationConfig': {'maxOutputTokens': 128}}
+    else:
+        url = ai_models.BASE[provider] + '/chat/completions'
+        headers['Authorization'] = 'Bearer ' + key
+        content = prompt if task != 'vision' else [
+            {'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + image}}]
+        body = {'model': model, 'messages': [{'role': 'user', 'content': content}], 'max_tokens': 128}
+        if provider == 'groq' and 'gpt-oss' in model:
+            body['reasoning_effort'] = 'low'
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    with opener.open(request, timeout=18) as response:
+        payload = json.loads(response.read(1024 * 1024))
+    if provider == 'gemini':
+        text = _gemini_response_text(payload)
+    else:
+        text = payload['choices'][0]['message']['content']
+    if not isinstance(text, str) or not text.strip():
+        return 'response'
+    pattern = {'chat': r'\bok\b', 'translation': r'\bhola\b', 'vision': r'\broj[oa]\b'}[task]
+    return 'responded' if re.search(pattern, text, re.I) else 'unexpected'
+
+
+def _probe_credential(provider, key, endpoint='', *, task=None, check=None):
     urls = {
-        'gemini': 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-        'groq': 'https://api.groq.com/openai/v1/models',
-        'mistral': 'https://api.mistral.ai/v1/models',
         'huggingface': 'https://huggingface.co/api/whoami-v2',
         'openrouter': 'https://openrouter.ai/api/v1/key',
         'fishaudio': 'https://api.fish.audio/wallet/self/api-credit?check_free_credit=true',
-        'nvidia': 'https://integrate.api.nvidia.com/v1/chat/completions',
     }
     if not key or not key.isascii() or not key.isprintable():
         return 'unreadable'
     headers = {'Accept': 'application/json', 'User-Agent': UA_BROWSER}
-    body = None
     if provider == 'azure':
         if not re.fullmatch(r'https://[a-z0-9-]+\.(?:cognitiveservices\.azure\.com|api\.cognitive\.microsoft\.com|services\.ai\.azure\.com)/?', endpoint, re.I | re.ASCII):
             return 'endpoint'
-        url = endpoint.rstrip('/') + '/documentintelligence/info?api-version=2024-11-30'
+        urls[provider] = endpoint.rstrip('/') + '/documentintelligence/info?api-version=2024-11-30'
         headers['Ocp-Apim-Subscription-Key'] = key
     else:
-        url = urls[provider]
-        if provider == 'gemini':
-            headers['x-goog-api-key'] = key
-        else:
-            headers['Authorization'] = 'Bearer ' + key
-        if provider == 'nvidia':
-            headers['Content-Type'] = 'application/json'
-            body = json.dumps({'model': 'meta/llama-3.3-70b-instruct', 'max_tokens': 1,
-                               'messages': [{'role': 'user', 'content': 'OK'}]}).encode()
+        headers['Authorization'] = 'Bearer ' + key
     opener = urllib.request.build_opener(_NoKeyRedirect(), urllib.request.HTTPSHandler(context=_SSL_CTX))
+    model = ''
     try:
-        with opener.open(urllib.request.Request(url, data=body, headers=headers), timeout=10) as response:
-            payload = json.loads(response.read(1024 * 1024))
+        if task:
+            model = _model_diagnostics(provider, key).get(task, {}).get('model')
+            if not model:
+                return 'resource'
+            if check is not None:
+                check['testedModel'] = model
+            return _probe_model(opener, provider, key, task, model)
+        deadline = time.monotonic() + 11
+        if provider in urls:
+            with opener.open(urllib.request.Request(urls[provider], headers=headers), timeout=8) as response:
+                payload = json.loads(response.read(1024 * 1024))
+            if not isinstance(payload, dict) or payload.get('error'):
+                return 'response'
+            if provider == 'openrouter':
+                data = payload.get('data')
+                if not isinstance(data, dict) or 'label' not in data:
+                    return 'response'
+                if data.get('is_disabled'):
+                    return 'rejected'
+                if data.get('limit_remaining') is not None and data['limit_remaining'] <= 0:
+                    return 'quota'
+            elif provider == 'fishaudio':
+                if not isinstance(payload.get('credit'), (int, float)):
+                    return 'response'
+                return 'verified' if payload['credit'] > 0 or payload.get('has_free_credit') else 'billing'
+            elif provider == 'huggingface' and (not payload.get('id') or not payload.get('auth')):
+                return 'response'
+            elif provider == 'azure':
+                return 'verified' if isinstance(payload.get('customDocumentModels'), dict) else 'response'
+        items = _catalogue_items(provider, key, deadline - time.monotonic(), opener)
+        _cache_models(provider, key, items)
+        return 'catalog' if provider == 'nvidia' else 'verified'
     except urllib.error.HTTPError as error:
         with error:
-            if provider == 'gemini' and error.code in (400, 403):
-                detail = error.read(8192).lower()
-                if any(tag in detail for tag in (b'api_key_invalid', b'api key not valid', b'api key expired', b'reported as leaked')):
-                    return 'rejected'
-            return _key_http_status(error.code)
+            detail = error.read(8192).lower()
+            if provider == 'gemini' and error.code in (400, 403) and any(tag in detail for tag in
+                    (b'api_key_invalid', b'api key not valid', b'api key expired', b'reported as leaked')):
+                return 'rejected'
+            if model:
+                _translation_mark_model_failure(provider, key, model, error, detail)
+            return 'resource' if _model_gone(error.code, detail) else _key_http_status(error.code)
     except OSError as error:
         return 'timeout' if isinstance(getattr(error, 'reason', error), TimeoutError) else 'network'
-    except ValueError:
+    except (ValueError, TypeError, AttributeError, IndexError, KeyError):
         return 'response'
-    if not isinstance(payload, dict) or payload.get('error'):
-        return 'response'
-    if provider == 'openrouter':
-        data = payload.get('data')
-        if not isinstance(data, dict) or 'label' not in data:
-            return 'response'
-        if data.get('is_disabled'):
-            return 'rejected'
-        if data.get('limit_remaining') is not None and data['limit_remaining'] <= 0:
-            return 'quota'
-    elif provider == 'fishaudio':
-        if not isinstance(payload.get('credit'), (int, float)):
-            return 'response'
-        if payload['credit'] <= 0 and not payload.get('has_free_credit'):
-            return 'billing'
-    elif provider == 'huggingface':
-        if not payload.get('id') or not payload.get('auth'):
-            return 'response'
-    elif provider == 'azure':
-        if not isinstance(payload.get('customDocumentModels'), dict):
-            return 'response'
-    else:
-        field = {'gemini': 'models', 'nvidia': 'choices'}.get(provider, 'data')
-        if not isinstance(payload.get(field), list) or not payload[field]:
-            return 'response'
-    return 'responded' if provider == 'nvidia' else 'verified'
 
 
 def _secure_credential_status(cfg):
@@ -701,6 +849,10 @@ def _secure_credential_status(cfg):
             if key and status not in ('endpoint', 'unreadable'):
                 row['slot'] = _key_slot(provider, key)
                 row.update(checks.get(_translation_model_identity(provider, key, ''), {}))
+                if provider in ai_models.BASE:
+                    models = _model_diagnostics(provider, key)
+                    if models:
+                        row['models'] = models
             rows.append(row)
     return {'providers': {p: bool(rows) for p, rows in slots.items()},
             'counts': {p: len(rows) for p, rows in slots.items()}, 'slots': slots}
@@ -714,56 +866,11 @@ HUGGINGFACE_KEYS = _config_keys(_CFG, 'huggingface')
 OPENROUTER_KEYS = _config_keys(_CFG, 'openrouter')
 NVIDIA_KEYS = _config_keys(_CFG, 'nvidia')
 
-_GEMINI_MODEL_FALLBACKS = ('gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash')
-_GROQ_MODEL_FALLBACKS = ('openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b')
-_GEMINI_MODEL_CACHE = {}
-_GEMINI_MODEL_CACHE_SECONDS = 900
-_GEMINI_VISION_MODEL_CACHE = {}
-_GROQ_VISION_MODEL_CACHE = {}
-_VISION_MODEL_LOCK = threading.Lock()
-_KNOWN_RETIRED_VISION_MODELS = {
-    'gemini': frozenset(),
-    'groq': frozenset(('meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct')),
-}
-_VISION_MEMORY_PATH = os.path.join(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(), 'AliothPDF', 'vision-models.json')
+_GEMINI_MODEL_FALLBACKS = ai_models.DEFAULTS['gemini']
 
-def _load_retired_vision_models():
-    try:
-        with open(_VISION_MEMORY_PATH, encoding='utf-8') as stream:
-            saved = json.load(stream)
-        return {provider: {model: expiry for model, expiry in saved.get(provider, {}).items()
-                if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9_./-]{1,120}', model)
-                and isinstance(expiry, (int, float)) and expiry > time.time()}
-                for provider in ('gemini', 'groq')}
-    except (OSError, ValueError, TypeError, AttributeError):
-        return {'gemini': {}, 'groq': {}}
 
-_RETIRED_VISION_MODELS = _load_retired_vision_models()
-
-def _vision_model_retired(provider, model):
-    if model in _KNOWN_RETIRED_VISION_MODELS.get(provider, ()):
-        return True
-    with _VISION_MODEL_LOCK:
-        return _RETIRED_VISION_MODELS.get(provider, {}).get(model, 0) > time.time()
-
-def _remember_retired_vision_model(provider, model):
-    if provider not in ('gemini', 'groq') or not re.fullmatch(r'[A-Za-z0-9_./-]{1,120}', model):
-        return
-    with _VISION_MODEL_LOCK:
-        _RETIRED_VISION_MODELS[provider][model] = time.time() + 30 * 86400
-        directory = os.path.dirname(_VISION_MEMORY_PATH)
-        temporary = _VISION_MEMORY_PATH + '.' + uuid.uuid4().hex + '.tmp'
-        try:
-            os.makedirs(directory, exist_ok=True)
-            with open(temporary, 'w', encoding='utf-8') as stream:
-                json.dump(_RETIRED_VISION_MODELS, stream)
-            os.replace(temporary, _VISION_MEMORY_PATH)
-        except OSError:
-            try: os.remove(temporary)
-            except OSError: pass
-
-def _vision_model_gone(status, body):
-    if status == 404:
+def _model_gone(status, body):
+    if status in (404, 410):
         return True
     if status != 400:
         return False
@@ -774,6 +881,8 @@ def _vision_model_gone(status, body):
         return code in ('model_decommissioned', 'model_not_found', 'model_disabled') or 'decommissioned' in message
     except (ValueError, TypeError, AttributeError):
         return False
+
+
 _TRANSLATION_PROVIDER_COOLDOWNS = {}
 _TRANSLATION_PROVIDER_RATE_LIMITS = {}
 _TRANSLATION_PROVIDER_QUOTA_STRIKES = {}
@@ -834,9 +943,19 @@ def _translation_retry_after(value):
         return 30
 
 
-def _translation_mark_model_failure(provider, key, model, error):
-    if not isinstance(error, urllib.error.HTTPError) or error.code not in (404, 410, 429, 503):
+def _translation_mark_model_failure(provider, key, model, error, detail=None):
+    if not isinstance(error, urllib.error.HTTPError):
         return 0
+    if error.code == 400 and detail is None:
+        detail = error.read(8192)
+    gone = _model_gone(error.code, detail)
+    if not gone and error.code not in (429, 503):
+        return 0
+    if gone:
+        ref = _translation_model_identity(provider, key, '')
+        with _KEY_HEALTH_LOCK:
+            if ref in _MODEL_CATALOGUES:
+                _MODEL_CATALOGUES[ref] = (0, *_MODEL_CATALOGUES[ref][1:])
     if error.code in (429, 503):
         raw = error.headers.get('Retry-After') if error.headers else None
         delay = _translation_retry_after(raw) if raw else (300 if error.code == 503 else 30)
@@ -911,7 +1030,7 @@ class _TranslationGenerationBudget:
                 if operation == 'generate' and credential and exc.code == 402:
                     _translation_mark_credential_payment_required(provider, credential)
                     self.note_provider_wait(provider, 3600)
-                if operation == 'generate' and credential and exc.code in (404, 410, 429, 503):
+                if operation == 'generate' and credential and exc.code in (400, 404, 410, 429, 503):
                     delay = _translation_mark_model_failure(provider, credential, model, exc)
                     if exc.code == 429:
                         self.note_provider_wait(provider, delay)
@@ -978,65 +1097,16 @@ class _TranslationGenerationBudget:
 
 
 def _list_gemini_models(key, budget=None):
-    """Flash estable más reciente; Pro sólo si no hay un Flash disponible."""
-    cached = _GEMINI_MODEL_CACHE.get(key)
-    if cached and cached[0] > time.monotonic():
-        return cached[1]
-    try:
-        req = urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=' + key, headers={'User-Agent': UA_BROWSER})
-        if budget:
-            data = budget.read_json(req, budget.timeout(3), 'gemini', operation='list_models', credential=key)
-        else:
-            with _provider_request(req, 'gemini', key, 15, catalogue=True) as resp: data = json.loads(resp.read())
-        available = [item.get('name', '').split('/', 1)[-1] for item in data.get('models', []) if 'generateContent' in item.get('supportedGenerationMethods', [])]
-        def stable_version(model, tier):
-            name = model.lower()
-            match = re.fullmatch(r'gemini-(\d+)(?:\.(\d+))?-' + tier, name)
-            if not match or any(part in name for part in ('preview', 'experimental', 'image', 'tts', 'live', 'audio', 'embedding', 'robotics', 'computer')): return None
-            return int(match.group(1)), int(match.group(2) or 0)
-        flash = [(stable_version(model, 'flash'), model) for model in available]
-        models = [model for version, model in sorted((item for item in flash if item[0] is not None), reverse=True)]
-        if not models:
-            pro = [(stable_version(model, 'pro'), model) for model in available]
-            models = [model for version, model in sorted((item for item in pro if item[0] is not None), reverse=True)]
-        if not models: models = list(_GEMINI_MODEL_FALLBACKS)
-        _GEMINI_MODEL_CACHE[key] = (time.monotonic() + _GEMINI_MODEL_CACHE_SECONDS, models)
-        return models
-    except Exception as exc:
-        if budget:
-            budget.record_failure(exc)
-        if budget and isinstance(exc, urllib.error.HTTPError):
-            exc.close()
-            if exc.code in (401, 403):
-                raise
-        return list(_GEMINI_MODEL_FALLBACKS)
+    return _available_models('gemini', key, 'chat', timeout=3 if budget else 10, budget=budget)
 
-def _list_gemini_vision_models(key, timeout=15):
-    cached = _GEMINI_VISION_MODEL_CACHE.get(key)
-    if cached and cached[0] > time.monotonic():
-        return [model for model in cached[1] if not _vision_model_retired('gemini', model)]
-    try:
-        req = urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=' + urllib.parse.quote(key, safe=''), headers={'User-Agent': UA_BROWSER})
-        with _provider_request(req, 'gemini', key, timeout, catalogue=True) as resp:
-            data = json.loads(resp.read())
-        ranked = []
-        for item in data.get('models', []):
-            name = item.get('name', '').split('/', 1)[-1]
-            match = re.fullmatch(r'gemini-(\d+)(?:\.(\d+))?-(flash|pro|flash-lite)', name.lower())
-            if match and 'generateContent' in item.get('supportedGenerationMethods', []):
-                tier = {'flash': 0, 'flash-lite': 1, 'pro': 2}[match.group(3)]
-                ranked.append((tier, -int(match.group(1)), -int(match.group(2) or 0), name))
-        models = [name for _, _, _, name in sorted(ranked)]
-        _GEMINI_VISION_MODEL_CACHE[key] = (time.monotonic() + 900, models)
-        return [model for model in models if not _vision_model_retired('gemini', model)]
-    except Exception:
-        models = cached[1] if cached else _GEMINI_MODEL_FALLBACKS
-        return [model for model in models if not _vision_model_retired('gemini', model)]
+
+def _list_gemini_vision_models(key, timeout=10):
+    return _available_models('gemini', key, 'vision', timeout)
+
 
 def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=False, translation=False):
     """Envía la petición con rotación de claves y modelo estable automático."""
     keys = keys if keys is not None else GEMINI_KEYS
-    last_error = None
     for key in dict.fromkeys(k for k in keys if k):
         if budget:
             if _translation_quota_wait('gemini', keys, '', _GEMINI_MODEL_FALLBACKS, budget):
@@ -1047,17 +1117,15 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                 budget.note_provider_wait('gemini', payment_wait)
                 continue
             budget.timeout()
-        try:
-            if vision:
-                models = _list_gemini_vision_models(key, timeout=budget.timeout(3) if budget else 15)
-            else:
-                models = _list_gemini_models(key, budget=budget) if budget else _list_gemini_models(key)
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            continue
+        if vision:
+            models = _list_gemini_vision_models(key, timeout=budget.timeout(3) if budget else 10)
+        else:
+            models = _list_gemini_models(key, budget=budget) if budget else _list_gemini_models(key)
         if translation:
             models = _order_translation_models('gemini', key, models)
         for model in models:
+            if not budget and _translation_model_wait('gemini', key, model)[0]:
+                continue
             if budget:
                 status, delay = _translation_model_wait('gemini', key, model)
                 if status:
@@ -1067,8 +1135,9 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                     continue
                 if _translation_quota_wait('gemini', keys, '', _GEMINI_MODEL_FALLBACKS, budget):
                     break
-            url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + urllib.parse.quote(key, safe='')
-            req = urllib.request.Request(url, data=body, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': UA_BROWSER})
+            url = ai_models.BASE['gemini'] + '/models/' + model + ':generateContent'
+            req = urllib.request.Request(url, data=body, method='POST', headers={
+                'Content-Type': 'application/json', 'User-Agent': UA_BROWSER, 'x-goog-api-key': key})
             request_timeout = budget.timeout(generation=True) if budget else timeout
             started = time.monotonic() if translation else None
             try:
@@ -1077,6 +1146,13 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                 else:
                     with _provider_request(req, 'gemini', key, request_timeout) as response:
                         payload = json.loads(response.read())
+                if not _gemini_response_text(payload).strip():
+                    _note_key_status('gemini', key, 'response')
+                    candidate = (payload.get('candidates') or [{}])[0]
+                    if (payload.get('promptFeedback') or {}).get('blockReason') or candidate.get('finishReason') in (
+                            'SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'):
+                        return payload, model
+                    continue
                 if translation:
                     _translation_record_model_result('gemini', key, model, budget.expected_translation_ids,
                                                      _gemini_response_text(payload), time.monotonic() - started)
@@ -1084,8 +1160,12 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                     _translation_clear_provider_cooldown('gemini', keys, '', _GEMINI_MODEL_FALLBACKS)
                 return payload, model
             except Exception as exc:
-                last_error = exc
                 print(f'[Gemini] {model} falló: {type(exc).__name__}')
+                if not budget and isinstance(exc, urllib.error.HTTPError):
+                    _translation_mark_model_failure('gemini', key, model, exc)
+                    exc.close()
+                    if exc.code in (401, 402, 403):
+                        break
                 if budget:
                     budget.record_failure(exc)
                     quota_blocked = False
@@ -1106,30 +1186,16 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                             break
     if budget:
         _translation_release_probe('gemini', budget)
-        raise RuntimeError('Gemini no respondió') from None
-    raise RuntimeError(f'Gemini no respondió: {last_error or "sin modelos compatibles"}')
+    raise RuntimeError('Gemini no respondió') from None
+
 
 def _read_groq_catalogue(key, timeout):
-    req = urllib.request.Request('https://api.groq.com/openai/v1/models',
-                                 headers={'Authorization': 'Bearer ' + key, 'User-Agent': UA_BROWSER})
-    with _provider_request(req, 'groq', key, timeout, catalogue=True) as response:
-        models = json.loads(response.read())['data']
-    if not isinstance(models, list):
-        raise ValueError('Catálogo de Groq inválido')
-    return models
-
-
-def _list_groq_models(key):
-    try:
-        available = {item.get('id', '') for item in _read_groq_catalogue(key, 15)}
-        return [model for model in _GROQ_MODEL_FALLBACKS if model in available]
-    except Exception:
-        return []
+    return _catalogue_items('groq', key, timeout)
 
 
 def _refresh_translation_groq_catalogue(key, identity):
     try:
-        available = frozenset(item['id'] for item in _read_groq_catalogue(key, 3) if item.get('active') is not False)
+        available = _cache_models('groq', key, _read_groq_catalogue(key, 3))['translation']
     except urllib.error.HTTPError as err:
         err.close()
         available = None
@@ -1147,6 +1213,9 @@ def _refresh_translation_groq_catalogue(key, identity):
 
 
 def _translation_groq_models(key, models, refresh=False):
+    cached = _cached_models('groq', key)
+    if not refresh and cached and cached[0] > time.monotonic():
+        return cached[1]['translation']
     identity = _translation_model_identity('groq', key, '')
     with _TRANSLATION_MODEL_LOCK:
         available, checked, next_refresh = _TRANSLATION_GROQ_CATALOGUES.get(identity, (None, 0, 0))
@@ -1159,8 +1228,10 @@ def _translation_groq_models(key, models, refresh=False):
                 threading.Thread(target=_refresh_translation_groq_catalogue, args=(key, identity), daemon=True).start()
             except RuntimeError:
                 _TRANSLATION_GROQ_REFRESHING.discard(identity)
+    if cached:
+        return cached[1]['translation']
     if available is not None and checked + 3600 > now:
-        return [model for model in models if model in available]
+        return list(available)
     return models
 
 
@@ -1183,7 +1254,7 @@ def _translation_response_complete(text, expected):
 
 def _gemini_response_text(payload):
     candidates = payload.get('candidates') or [{}]
-    return ''.join(part.get('text', '') for part in candidates[0].get('content', {}).get('parts', []))
+    return ''.join(part.get('text', '') for part in (candidates[0].get('content') or {}).get('parts', []) if not part.get('thought'))
 
 
 def _translation_record_model_result(provider, key, model, expected, text, elapsed):
@@ -1217,38 +1288,23 @@ def _order_translation_models(provider, key, models):
         ordered[index] = model
     return ordered
 
-def _list_groq_vision_models(key, timeout=15):
-    cached = _GROQ_VISION_MODEL_CACHE.get(key)
-    if cached and cached[0] > time.monotonic():
-        return [model for model in cached[1] if not _vision_model_retired('groq', model)]
-    try:
-        req = urllib.request.Request('https://api.groq.com/openai/v1/models', headers={'Authorization': 'Bearer ' + key, 'User-Agent': UA_BROWSER})
-        with _provider_request(req, 'groq', key, timeout, catalogue=True) as resp:
-            data = json.loads(resp.read())
-        available = [item for item in data.get('data', []) if item.get('active') is not False
-                     and 'image' in item.get('input_modalities', [])
-                     and 'text' in item.get('output_modalities', [])
-                     and isinstance(item.get('id'), str)]
-        available.sort(key=lambda item: (item['id'] != 'qwen/qwen3.8-27b', -int(item.get('created') or 0)))
-        models = [item['id'] for item in available]
-        _GROQ_VISION_MODEL_CACHE[key] = (time.monotonic() + 900, models)
-        return [model for model in models if not _vision_model_retired('groq', model)]
-    except Exception:
-        models = cached[1] if cached else ['qwen/qwen3.8-27b']
-        return [model for model in models if not _vision_model_retired('groq', model)]
+def _list_groq_vision_models(key, timeout=10):
+    return _available_models('groq', key, 'vision', timeout)
 
-_TEXT_PROVIDER_SPECS = (
-    ('groq', GROQ_KEYS, 'https://api.groq.com/openai/v1/chat/completions', _GROQ_MODEL_FALLBACKS),
-    ('mistral', MISTRAL_KEYS, 'https://api.mistral.ai/v1/chat/completions', ('mistral-small-latest',)),
-    ('openrouter', OPENROUTER_KEYS, 'https://openrouter.ai/api/v1/chat/completions', ('qwen/qwen3.8-27b:free', 'openai/gpt-oss-20b:free')),
-    ('nvidia', NVIDIA_KEYS, 'https://integrate.api.nvidia.com/v1/chat/completions', ('meta/llama-3.3-70b-instruct',)),
-    ('huggingface', HUGGINGFACE_KEYS, 'https://router.huggingface.co/v1/chat/completions', ('meta-llama/Llama-3.3-70B-Instruct:novita',)),
-)
+
+def _text_provider_specs():
+    return tuple((provider, keys, ai_models.BASE[provider] + '/chat/completions', ai_models.DEFAULTS[provider])
+                 for provider, keys in [('groq', GROQ_KEYS), ('mistral', MISTRAL_KEYS),
+                                        ('openrouter', OPENROUTER_KEYS), ('nvidia', NVIDIA_KEYS),
+                                        ('huggingface', HUGGINGFACE_KEYS)])
+
+
+_TEXT_PROVIDER_SPECS = _text_provider_specs()
 
 
 def _translation_provider_signature(provider, keys, endpoint, models):
     import hashlib
-    resolved_models = [list(_GEMINI_MODEL_CACHE.get(key, (None, []))[1]) for key in keys] if provider == 'gemini' else []
+    resolved_models = [(cached[1]['translation'] if (cached := _cached_models(provider, key)) else []) for key in keys]
     settings = json.dumps([list(keys), endpoint, list(models), resolved_models], ensure_ascii=True).encode('utf-8')
     return hashlib.sha256(settings).digest()
 
@@ -1413,8 +1469,7 @@ def _translation_ready_providers(specs, budget=None):
     return ready or network_cooled
 
 
-def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature, budget=None, *, plain_text=False, vision=False, translation=False):
-    last_error = None
+def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature, budget=None, *, plain_text=False, vision=False, translation=False, options=None):
     messages = [{'role': 'user', 'content': prompt}]
     if not plain_text:
         messages.insert(0, {'role': 'system', 'content': 'Devuelve exclusivamente JSON válido, sin markdown.'})
@@ -1427,12 +1482,20 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                 budget.failures.add('PROVIDER_PAYMENT_REQUIRED')
                 budget.note_provider_wait(provider, payment_wait)
                 continue
-        available = _list_groq_vision_models(key, timeout=budget.timeout(3) if budget else 15) if vision else models
+        if vision:
+            available = _list_groq_vision_models(key, timeout=budget.timeout(3) if budget else 10)
+        elif translation and provider == 'groq':
+            available = _translation_groq_models(key, models)
+        elif models == ai_models.DEFAULTS.get(provider):
+            available = _available_models(provider, key, 'translation' if translation else 'chat',
+                                          timeout=3 if budget else 10, budget=budget)
+        else:
+            available = models
         if translation:
-            if provider == 'groq':
-                available = _translation_groq_models(key, available)
             available = _order_translation_models(provider, key, available)
         for model in available:
+            if not budget and _translation_model_wait(provider, key, model)[0]:
+                continue
             if budget:
                 status, delay = _translation_model_wait(provider, key, model)
                 if status:
@@ -1442,7 +1505,7 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                     continue
                 if _translation_quota_wait(provider, keys, endpoint, models, budget):
                     break
-            parameters = {'model': model, 'messages': messages, 'temperature': temperature}
+            parameters = {'messages': messages, 'temperature': temperature, **(options or {}), 'model': model}
             if translation and provider == 'groq' and model == 'openai/gpt-oss-20b':
                 parameters.update(reasoning_effort='low', max_completion_tokens=4096)
             body = json.dumps(parameters).encode('utf-8')
@@ -1454,7 +1517,7 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                     payload = budget.read_json(request, request_timeout, provider, model, credential=key)
                 else:
                     with _provider_request(request, provider, key, request_timeout) as response: payload = json.loads(response.read())
-                choices = (payload.get('choices') or [{}]) if translation else payload.get('choices', [{}])
+                choices = payload.get('choices') or [{}]
                 text = choices[0].get('message', {}).get('content', '')
                 if translation:
                     _translation_record_model_result(provider, key, model, budget.expected_translation_ids,
@@ -1462,13 +1525,17 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                 if isinstance(text, str) and text.strip():
                     if budget:
                         _translation_clear_provider_cooldown(provider, keys, endpoint, models)
-                    return (text.strip(), provider, model) if budget else (text.strip(), provider)
-                last_error = RuntimeError('respuesta vacía')
+                    return text.strip(), provider, model
+                _note_key_status(provider, key, 'response')
                 if budget:
-                    budget.record_failure(last_error)
+                    budget.record_failure(RuntimeError('respuesta vacía'))
             except Exception as exc:
-                last_error = exc
                 print(f'[AI {provider}] {model} falló: {type(exc).__name__}')
+                if not budget and isinstance(exc, urllib.error.HTTPError):
+                    _translation_mark_model_failure(provider, key, model, exc)
+                    exc.close()
+                    if exc.code in (401, 402, 403):
+                        break
                 if budget:
                     budget.record_failure(exc)
                     quota_blocked = False
@@ -1491,8 +1558,7 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                             break
     if budget:
         _translation_release_probe(provider, budget)
-        raise RuntimeError(provider + ' no respondió') from None
-    raise RuntimeError(f'{provider} no respondió: {last_error or "sin modelo compatible"}')
+    raise RuntimeError(provider + ' no respondió') from None
 
 def _generate_text_json_with_fallback(prompt, temperature=0, budget=None):
     """Traducción prioriza Groq o el último proveedor útil; mantiene los respaldos."""
@@ -1512,8 +1578,7 @@ def _generate_text_json_with_fallback(prompt, temperature=0, budget=None):
             elif budget:
                 text, _, model = _openai_generate_json(provider, keys, endpoint, models, prompt, temperature, budget=budget, translation=True)
             else:
-                text, resolved_provider = _openai_generate_json(provider, keys, endpoint, models, prompt, temperature)
-                return text, resolved_provider, models[0]
+                text, _, model = _openai_generate_json(provider, keys, endpoint, models, prompt, temperature)
             if text.strip():
                 if budget and (not budget.expected_translation_ids or _translation_response_complete(text, budget.expected_translation_ids)):
                     _translation_remember_provider(provider, specs)
@@ -2146,7 +2211,7 @@ x/y deben incluir todos los bordes de tablas y cuadros. cells incluye SOLO texto
                     'cells': {'type': 'array'}, 'images': {'type': 'array'}
                 }, 'required': ['x', 'y', 'cells', 'images']}
             }}).encode()
-            result, model = _gemini_generate_json(body, timeout=150)
+            result, model = _gemini_generate_json(body, timeout=150, vision=True)
             print(f'[Excel IA] Modelo usado: {model}')
             raw = result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '')
             raw = _re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=_re.I)
@@ -2280,7 +2345,7 @@ Incluye en shapes cuadros blancos, tarjetas, barras y conectores que puedan edit
         'responseMimeType': 'application/json', 'temperature': 0.05, 'candidateCount': 1, 'maxOutputTokens': 7000,
         'responseJsonSchema': {'type': 'object', 'properties': {'blocks': {'type': 'array'}, 'tables': {'type': 'array'}, 'shapes': {'type': 'array'}}, 'required': ['blocks', 'tables', 'shapes']}
     }}).encode()
-    result, model = _gemini_generate_json(body, timeout=150)
+    result, model = _gemini_generate_json(body, timeout=150, vision=True)
     print(f'[Office IA] Modelo usado: {model}')
     raw = result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '')
     parse_failed = False
@@ -3753,6 +3818,8 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 return self._delete_secure_credential()
             if self.path == '/api/ai/generate-json':
                 return self._generate_ai_json()
+            if self.path.startswith('/api/ai/completions/'):
+                return self._proxy_completions(self.path.removeprefix('/api/ai/completions/'))
             if self.path == '/api/ai/chat':
                 return self._generate_ai_chat()
             if self.path == '/api/ai/chat/cancel':
@@ -3834,7 +3901,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             elif '/v1beta/' in path_lower or 'gemini' in path_lower:
                 self._proxy_gemini()
             elif '/groq/' in path_lower:
-                self._proxy_groq()
+                self._proxy_completions('groq')
             elif self.path == '/data-extract/azure':
                 return self._data_extract_azure()
             elif self.path == '/data-extract/multi':
@@ -4097,7 +4164,11 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(self._read_body())
         except ValueError:
             return self._send_json(400, {'ok': False})
-        if not isinstance(data, dict) or set(data) != {'provider', 'slot'} or data['provider'] not in _KEY_PROVIDERS:
+        if (not isinstance(data, dict) or set(data) not in ({'provider', 'slot'}, {'provider', 'slot', 'task'})
+                or data['provider'] not in _KEY_PROVIDERS):
+            return self._send_json(400, {'ok': False})
+        task = data.get('task')
+        if 'task' in data and (data['provider'] not in ai_models.BASE or task not in ai_models.tasks(data['provider'])):
             return self._send_json(400, {'ok': False})
         provider, slot = data['provider'], data['slot']
         cfg = load_config()
@@ -4116,13 +4187,16 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(409, {'ok': False})
         started = time.monotonic()
         try:
+            check = {'task': task} if task else {}
             try:
-                status = _probe_credential(provider, key, endpoint)
+                status = _probe_credential(provider, key, endpoint, task=task, check=check)
             except Exception:
                 status = 'response'
-            check = {'checkStatus': status, 'checkedAt': int(time.time() * 1000),
-                     'elapsedMs': round((time.monotonic() - started) * 1000)}
+            check.update(checkStatus=status, checkedAt=int(time.time() * 1000),
+                         elapsedMs=round((time.monotonic() - started) * 1000))
             _publish_key_status(identity, status, check)
+            if provider in ai_models.BASE:
+                check = {**check, 'models': _model_diagnostics(provider, key)}
         finally:
             with _KEY_HEALTH_LOCK:
                 _KEY_CHECKING.discard(identity)
@@ -4179,13 +4253,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
         HUGGINGFACE_KEYS = _config_keys(_CFG, 'huggingface')
         OPENROUTER_KEYS = _config_keys(_CFG, 'openrouter')
         NVIDIA_KEYS = _config_keys(_CFG, 'nvidia')
-        _TEXT_PROVIDER_SPECS = (
-            ('groq', GROQ_KEYS, 'https://api.groq.com/openai/v1/chat/completions', _GROQ_MODEL_FALLBACKS),
-            ('mistral', MISTRAL_KEYS, 'https://api.mistral.ai/v1/chat/completions', ('mistral-small-latest',)),
-            ('openrouter', OPENROUTER_KEYS, 'https://openrouter.ai/api/v1/chat/completions', ('openai/gpt-oss-20b:free',)),
-            ('nvidia', NVIDIA_KEYS, 'https://integrate.api.nvidia.com/v1/chat/completions', ('meta/llama-3.3-70b-instruct',)),
-            ('huggingface', HUGGINGFACE_KEYS, 'https://router.huggingface.co/v1/chat/completions', ('meta-llama/Llama-3.3-70B-Instruct:novita',)),
-        )
+        _TEXT_PROVIDER_SPECS = _text_provider_specs()
         AZURE_KEYS, FISHAUDIO_KEYS = _config_keys(_CFG, 'azure'), _config_keys(_CFG, 'fishaudio')
         AZURE_ENDPOINTS = [v.strip() for k, v in _CFG.items('azure') if k.startswith('endpoint') and v.strip()] if _CFG.has_section('azure') else []
 
@@ -5403,142 +5471,50 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
 
     def _proxy_gemini(self):
         body = self._read_body()
-        raw_suffix = self.path.split('/v1beta/')[-1]
-        suffix_path, _, qs = raw_suffix.partition('?')
-        auto_vision = suffix_path.startswith('models/auto-vision:')
-        vision_deadline = time.monotonic() + 25 if auto_vision else None
-        params = urllib.parse.parse_qs(qs)
-        
-        # Extraer la clave enviada por el usuario en el query string si existe
-        user_key = params.pop('key', [None])[0]
-        extra_qs = urllib.parse.urlencode({k: v[0] for k, v in params.items()})
-
-        # Construir la lista de claves a probar (primero la del usuario, luego las del config.ini)
-        keys_to_try = []
-        if user_key and user_key.strip():
-            keys_to_try.append(user_key.strip())
-        keys_to_try.extend(GEMINI_KEYS)
-        keys_to_try = list(dict.fromkeys(key for key in keys_to_try if key))
-
-        if not keys_to_try:
-            print("[Proxy Gemini] Error: No se proporcionó ninguna clave API de Gemini")
+        path, _, query = self.path.partition('?')
+        user_key = urllib.parse.parse_qs(query).get('key', [''])[0].strip()
+        keys = [key for key in [user_key, *GEMINI_KEYS] if key]
+        if not keys:
             return self._send_error(503, 'Falta Gemini Key')
-
-        print(f"[Proxy Gemini] Procesando request. Claves disponibles: {len(keys_to_try)} (Usuario: {bool(user_key)})")
-
-        last_err = None
-        last_err_content = None
-        for key in keys_to_try:
-            if vision_deadline and time.monotonic() >= vision_deadline: break
-            candidates = [suffix_path]
-            if suffix_path.startswith('models/'):
-                current = suffix_path.split(':', 1)[0].split('/', 1)[-1]
-                if auto_vision or re.fullmatch(r'gemini-\d+(?:\.\d+)?-flash', current.lower()):
-                    models = _list_gemini_vision_models(key, timeout=min(15, max(1, vision_deadline - time.monotonic()))) if auto_vision else _list_gemini_models(key)
-                    candidates = [suffix_path.replace('models/' + current, 'models/' + model, 1) for model in models]
-                    if not auto_vision and suffix_path not in candidates: candidates.append(suffix_path)
-            for candidate in candidates:
-                if vision_deadline and time.monotonic() >= vision_deadline: break
-                url = f'https://generativelanguage.googleapis.com/v1beta/{candidate}?key={key}'
-                if extra_qs: url += f'&{extra_qs}'
-                req = urllib.request.Request(url, data=body, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': UA_BROWSER})
-                try:
-                    timeout = min(12, max(1, vision_deadline - time.monotonic())) if vision_deadline else 30
-                    with _provider_request(req, 'gemini', key, timeout) as resp:
-                        result = resp.read()
-                    return self._send_raw(200, result)
-                except urllib.error.HTTPError as e:
-                    last_err, last_err_content = e, e.read()
-                    if auto_vision and _vision_model_gone(e.code, last_err_content) and candidate.startswith('models/'):
-                        _remember_retired_vision_model('gemini', candidate.split(':', 1)[0].split('/', 1)[-1])
-                    if auto_vision and (_vision_model_gone(e.code, last_err_content) or e.code in (429, 500, 502, 503)):
-                        continue
-                    if e.code == 404 and candidate == suffix_path and suffix_path.startswith('models/'):
-                        current = suffix_path.split(':', 1)[0].split('/', 1)[-1]
-                        candidates.extend(suffix_path.replace('models/' + current, 'models/' + model, 1) for model in _list_gemini_models(key) if model != current and suffix_path.replace('models/' + current, 'models/' + model, 1) not in candidates)
-                        continue
-                    print(f"[Proxy Gemini] Error HTTP {e.code} con clave ...{key[-6:] if len(key) > 6 else ''}")
-                    if e.code in (401, 403, 404, 429, 500, 502, 503): break
-                    return self._send_raw(e.code, last_err_content)
-                except Exception as e:
-                    print(f"[Proxy Gemini] Error de conexión con clave ...{key[-6:]}: {e}")
-                    last_err_content = json.dumps({'error': {'message': str(e)}}).encode()
-                    break
-
-        err_body = last_err_content if last_err_content else b'{"error": {"message": "Todas las claves fallaron"}}'
-        self._send_raw(last_err.code if last_err else 503, err_body)
-
-    def _proxy_groq(self):
-        body = self._read_body()
-        url = 'https://api.groq.com/openai/v1/chat/completions'
+        vision = 'auto-vision:' in path or b'"inline_data"' in body or b'"inlineData"' in body
+        budget = _ChatGenerationBudget(None, vision)
         try:
-            payload = json.loads(body)
-            is_vision = any(isinstance(message.get('content'), list) and any(
-                isinstance(part, dict) and part.get('type') == 'image_url' for part in message['content'])
-                for message in payload.get('messages', []))
-        except (ValueError, TypeError, AttributeError):
-            payload, is_vision = None, False
-        vision_deadline = time.monotonic() + 30 if is_vision else None
-        
-        # Extraer key del request
-        auth_header = self.headers.get('Authorization', '')
-        user_key = auth_header.replace('Bearer ', '').strip() if auth_header.lower().startswith('bearer ') else None
-        
-        keys_to_try = []
-        if user_key and user_key.strip():
-            keys_to_try.append(user_key.strip())
-        keys_to_try.extend(GROQ_KEYS)
-        
-        if not keys_to_try:
-            print("[Proxy Groq] Error: No se proporcionó ninguna clave API de Groq")
-            return self._send_error(503, 'Falta Groq Key')
-            
-        print(f"[Proxy Groq] Procesando request. Claves disponibles: {len(keys_to_try)} (Usuario: {bool(user_key)})")
-        
-        last_err = None
-        last_err_content = None
-        for key in keys_to_try:
-            if vision_deadline and time.monotonic() >= vision_deadline: break
-            if is_vision:
-                models = _list_groq_vision_models(key, timeout=min(15, max(1, vision_deadline - time.monotonic())))
-                preferred = payload.get('model')
-                if preferred in models:
-                    models.remove(preferred)
-                    models.insert(0, preferred)
-                bodies = [json.dumps({**payload, 'model': model}).encode() for model in models]
-            else:
-                bodies = [body]
-            for request_body in bodies:
-                if vision_deadline and time.monotonic() >= vision_deadline: break
-                req = urllib.request.Request(url, data=request_body, method='POST', headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json', 'User-Agent': UA_BROWSER})
-                try:
-                    timeout = min(15, max(1, vision_deadline - time.monotonic())) if vision_deadline else 30
-                    with _provider_request(req, 'groq', key, timeout) as resp:
-                        result = resp.read()
-                    return self._send_raw(200, result)
-                except urllib.error.HTTPError as e:
-                    last_err, last_err_content = e, e.read()
-                    if is_vision and _vision_model_gone(e.code, last_err_content):
-                        _remember_retired_vision_model('groq', json.loads(request_body)['model'])
-                    if not is_vision and e.code in (400, 404) and request_body is body:
-                        try:
-                            payload = json.loads(body); current = payload.get('model', '')
-                            for model in _list_groq_models(key):
-                                if model != current:
-                                    clone = dict(payload); clone['model'] = model; bodies.append(json.dumps(clone).encode())
-                        except Exception: pass
-                        continue
-                    print(f"[Proxy Groq] Error HTTP {e.code} con clave ...{key[-6:] if len(key) > 6 else ''}")
-                    if is_vision and e.code in (400, 404, 429, 500, 502, 503): continue
-                    if e.code in (400, 401, 403, 404, 429, 500, 502, 503): break
-                    return self._send_raw(e.code, last_err_content)
-                except Exception as e:
-                    print(f"[Proxy Groq] Error de conexión con clave ...{key[-6:]}: {e}")
-                    last_err_content = json.dumps({'error': {'message': str(e)}}).encode()
-                    break
+            payload, _ = _gemini_generate_json(body, keys, budget=budget, vision=vision)
+            return self._send_json(200, payload)
+        except (RuntimeError, TimeoutError):
+            code = 429 if 'PROVIDER_RATE_LIMITED' in budget.failures else 503
+            return self._send_json(code, {'error': {'message': 'Gemini no disponible'}})
 
-        err_body = last_err_content if last_err_content else b'{"error": {"message": "Todas las claves fallaron"}}'
-        self._send_raw(last_err.code if last_err else 503, err_body)
+    def _proxy_completions(self, provider):
+        spec = next((spec for spec in _TEXT_PROVIDER_SPECS if spec[0] == provider), None)
+        if not spec:
+            return self._send_json(400, {'ok': False})
+        _, saved, endpoint, models = spec
+        auth = self.headers.get('Authorization', '')
+        user_key = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        keys = [key for key in [user_key, *saved] if key]
+        if not keys:
+            return self._send_json(503, {'ok': False})
+        try:
+            payload = json.loads(self._read_body())
+            messages = payload['messages']
+            if not isinstance(messages, list) or not messages:
+                raise ValueError()
+            vision = any(isinstance(message.get('content'), list) and any(
+                isinstance(part, dict) and part.get('type') == 'image_url' for part in message['content'])
+                for message in messages)
+            if vision and provider != 'groq':
+                raise ValueError()
+            options = {k: payload[k] for k in ('messages', 'max_tokens', 'response_format') if k in payload}
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return self._send_json(400, {'ok': False})
+        budget = _ChatGenerationBudget(None, vision)
+        try:
+            text, _, model = _openai_generate_json(provider, keys, endpoint, models, '', payload.get('temperature', 0.7),
+                budget=budget, plain_text=True, vision=vision, options=options)
+            return self._send_json(200, {'model': model, 'choices': [{'message': {'content': text}}]})
+        except (RuntimeError, TimeoutError):
+            return self._send_json(429 if 'PROVIDER_RATE_LIMITED' in budget.failures else 503, {'ok': False})
 
     def _forward(self, req):
         try:
@@ -5729,7 +5705,7 @@ Responde en formato JSON: {{"campo": "valor"}}
 Solo incluye campos con valor llenado."""})
             body = _json.dumps({"contents": [{"parts": parts}]}).encode()
             try:
-                resp_data, model_name = _gemini_generate_json(body, _effective_gemini_keys, timeout=7)
+                resp_data, model_name = _gemini_generate_json(body, _effective_gemini_keys, timeout=7, vision=True)
                 text = resp_data.get('candidates',[{}])[0].get('content',{}).get('parts',[{}])[0].get('text','')
                 if text:
                     gemini_text = text
@@ -5907,53 +5883,20 @@ INSTRUCCIONES:
 14. Responde ÚNICAMENTE con JSON plano: {{"COLUMNA": "valor"}}"""
 
         groq_result = {}
-        if _effective_groq_keys:
+        if _effective_groq_keys or openrouter_api_key_body:
+            provider = 'groq' if _effective_groq_keys else 'openrouter'
             try:
-                key = _effective_groq_keys[0]
-                body_groq = _json.dumps({
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [{"role": "user", "content": groq_prompt}],
-                    "max_tokens": 1024,
-                    "temperature": 0,
-                    "response_format": {"type": "json_object"}
-                }).encode()
-                import urllib.request, ssl
-                req_g = urllib.request.Request(
-                    'https://api.groq.com/openai/v1/chat/completions',
-                    data=body_groq, method='POST',
-                    headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {key}'}
-                )
-                with _provider_request(req_g, 'groq', key, 30) as r:
-                    gd = _json.loads(r.read())
-                raw = gd.get('choices',[{}])[0].get('message',{}).get('content','')
-                s = raw.find('{'); e = raw.rfind('}')
-                if s >= 0 and e >= 0:
-                    groq_result = _json.loads(raw[s:e+1])
-                    print(f"[DEX Multi] Groq consolidado: {len(groq_result)} campos")
-            except Exception as e:
-                print(f"[DEX Multi] Groq error: {e}")
-        elif openrouter_api_key_body:
-            try:
-                body_or = _json.dumps({
-                    "model": "meta-llama/llama-3.3-70b-instruct",
-                    "messages": [{"role": "user", "content": groq_prompt}],
-                    "temperature": 0
-                }).encode()
-                import urllib.request, ssl
-                req_or = urllib.request.Request(
-                    'https://openrouter.ai/api/v1/chat/completions',
-                    data=body_or, method='POST',
-                    headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {openrouter_api_key_body}'}
-                )
-                with _provider_request(req_or, 'openrouter', openrouter_api_key_body, 30) as r:
-                    gd = _json.loads(r.read())
-                raw = gd.get('choices',[{}])[0].get('message',{}).get('content','')
-                s = raw.find('{'); e = raw.rfind('}')
-                if s >= 0 and e >= 0:
-                    groq_result = _json.loads(raw[s:e+1])
-                    print(f"[DEX Multi] OpenRouter consolidado: {len(groq_result)} campos")
-            except Exception as e:
-                print(f"[DEX Multi] OpenRouter error: {e}")
+                options = {'max_tokens': 1024}
+                if provider == 'groq':
+                    options['response_format'] = {'type': 'json_object'}
+                raw, _, _ = _openai_generate_json(provider, _effective_groq_keys or [openrouter_api_key_body],
+                    ai_models.BASE[provider] + '/chat/completions', ai_models.DEFAULTS[provider],
+                    groq_prompt, 0, budget=_ChatGenerationBudget(None, False), options=options)
+                start, end = raw.find('{'), raw.rfind('}')
+                if start >= 0 and end >= start:
+                    groq_result = _json.loads(raw[start:end+1])
+            except (RuntimeError, TimeoutError, ValueError):
+                print(f"[DEX Multi] {provider} sin respuesta válida")
 
         # Si Groq no respondió, usar Azure como fallback
         if not groq_result and azure_fields:

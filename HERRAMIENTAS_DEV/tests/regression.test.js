@@ -13,10 +13,11 @@ test('Python proxy compiles', () => {
   execFileSync(python, ['-m', 'py_compile', path.join(root, '_proxy.py')]);
 });
 
-test('Gemini uses the supported stable model', () => {
-  const sources = ['js/ai_functions.js', 'js/app.ai.js', 'js/app.ui.js', '_proxy.py'].map(read).join('\n');
-  assert.match(sources, /gemini-3\.6-flash/);
-  assert.doesNotMatch(sources.replace(/js\/version\.js/g, ''), /gemini-2\.(0|5)-flash/);
+test('Gemini and Groq use automatic selection in the editor', () => {
+  const sources = ['js/ai_functions.js', 'js/app.ai.js', 'js/app.ui.js'].map(read).join('\n');
+  assert.match(sources, /models\/auto:generateContent/);
+  assert.doesNotMatch(sources, /models\/gemini-[\d.]+-|llama-3\.3-70b-versatile|gemma2-9b-it/);
+  assert.match(read('_proxy.py'), /ai_models\.select\(/);
 });
 
 test('API key persistence uses Windows DPAPI and never sends a key in status', () => {

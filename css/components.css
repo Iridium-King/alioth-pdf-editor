@@ -1063,6 +1063,7 @@ body.dark-mode .security-input-group input {
 
 .pref-secure-key-slots span {
     display: inline-flex;
+    flex-wrap: wrap;
     width: 100%;
     box-sizing: border-box;
     align-items: center;
@@ -1092,6 +1093,29 @@ body.dark-mode .security-input-group input {
 }
 
 .pref-secure-key-slots .key-error { color: #ffacb2; background: #ef444420; }
+
+.pref-models {
+    order: 1;
+    flex: 1 0 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.pref-models summary { cursor: pointer; font-weight: 600; padding: 2px 0; }
+.pref-models > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: #0f172a66;
+    color: #e2e8f0;
+}
+.pref-models > div > div { flex: 1 1 175px; min-width: 0; }
+.pref-models .model-notice small:last-child { color: #ffdb9e; }
+.pref-models .key-ok small:last-child { color: #91e6c2; }
+.pref-key-card[data-keys-collapsed="true"] .pref-models { display: none; }
 
 .pref-secure-key-slots button:not(.pref-check-key) {
     flex-shrink: 0;
