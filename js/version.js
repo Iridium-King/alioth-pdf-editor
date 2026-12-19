@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.56';
+const ALIOTH_VERSION = '3.2.57';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.57',
+        date: '2026-12-19',
+        items: [{ type: 'fix', text: '<strong>Inicio tras la suspensión</strong> · Si la carga local se interrumpe, Alioth recupera los módulos incluidos en la aplicación y comprueba los controles de la ventana antes de habilitar el editor.' }]
+    },
     {
         version: '3.2.56',
         date: '2026-12-09',

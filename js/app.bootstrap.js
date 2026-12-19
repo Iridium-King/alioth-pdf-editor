@@ -41,6 +41,9 @@ const app = window.app;
             let state = 'editor-ready';
             try {
                 await app.init();
+                if (window.__aliothNativeHost && !(await app.nativeChromeReady)) {
+                    throw new Error('No se pudo iniciar la barra de título.');
+                }
             } catch (error) {
                 state = 'editor-failed';
                 console.error('No se pudo iniciar ALIOTH PDF EDITOR.', error);

@@ -226,7 +226,10 @@ function mount() {
     document.fonts?.addEventListener('loadingdone', scheduleFit);
     window.addEventListener('resize', scheduleFit);
     fitRibbon();
-    initNativeChrome(titlebar);
+    app.nativeChromeReady = initNativeChrome(titlebar).catch(error => {
+        console.error('No se pudo conectar la ventana con WebView2.', error);
+        return false;
+    });
 }
 
 async function initNativeChrome(titlebar) {
@@ -251,8 +254,8 @@ async function initNativeChrome(titlebar) {
         pending.set(id, value => { clearTimeout(timer); resolve(value); });
         window.chrome.webview.postMessage({ channel: 'alioth-window', id, action, body, edge: body?.edge });
     });
-    const result = await request('init-frameless');
-    if (!result?.ok) return;
+    const result = await request('init-frameless') ?? await request('init-frameless');
+    if (!result?.ok) return false;
     titlebar.classList.toggle('window-active', result.is_active === true);
     document.body.classList.add('native-chrome');
     titlebar.querySelector('.chrome-window-controls').hidden = false;
@@ -297,6 +300,7 @@ async function initNativeChrome(titlebar) {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(async () => { update(await request('state')); persist(); }, 150);
     });
+    return true;
 }
 
 function restore() {
