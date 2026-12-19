@@ -495,8 +495,113 @@ def _unprotect_secret(value):
     except Exception:
         return ''
 
+def _config_key_entries(cfg, section):
+    if cfg.has_section(section):
+        for name, value in cfg.items(section):
+            if name.startswith('api_key') and value.strip():
+                yield name, _unprotect_secret(value.strip())
+
+
 def _config_keys(cfg, section):
-    return [_unprotect_secret(v.strip()) for k, v in cfg.items(section) if k.startswith('api_key') and v.strip()] if cfg.has_section(section) else []
+    return [key for _, key in _config_key_entries(cfg, section)]
+
+_KEY_PROVIDERS = ('gemini', 'groq', 'azure', 'fishaudio', 'mistral', 'huggingface', 'openrouter', 'nvidia')
+_KEY_HEALTH = OrderedDict()
+_KEY_REPORTS = OrderedDict()
+_KEY_HEALTH_LOCK = threading.Lock()
+
+
+def _credential_saved(provider, key, count, duplicate=False):
+    result = {'ok': True, 'count': count, 'duplicate': duplicate}
+    if provider in ('mistral', 'openrouter', 'nvidia', 'huggingface'):
+        # Direct browser requests report only a session reference and an HTTP status.
+        ref = result['reportId'] = uuid.uuid4().hex
+        with _KEY_HEALTH_LOCK:
+            _KEY_REPORTS[ref] = _translation_model_identity(provider, key, '')
+            if len(_KEY_REPORTS) > 512:
+                _KEY_REPORTS.popitem(last=False)
+    return result
+
+
+def _note_key_status(provider, key, status):
+    if key:
+        _publish_key_status(_translation_model_identity(provider, key, ''), status)
+
+
+def _publish_key_status(identity, status):
+    with _KEY_HEALTH_LOCK:
+        if _KEY_HEALTH.get(identity) == status:
+            return
+        _KEY_HEALTH[identity] = status
+        _KEY_HEALTH.move_to_end(identity)
+        if len(_KEY_HEALTH) > 512:
+            _KEY_HEALTH.popitem(last=False)
+    with _CLIENTS_LOCK:
+        for events in _EVENT_QUEUES.values():
+            events.put({'action': 'credential_status'})
+
+
+def _key_http_status(code):
+    if 200 <= code < 300:
+        return 'ok'
+    return {0: 'network', 401: 'rejected', 402: 'billing', 403: 'denied', 404: 'resource',
+            408: 'timeout', 410: 'resource', 429: 'quota', 504: 'timeout'}.get(
+                code, 'service' if code >= 500 else 'request')
+
+
+@contextmanager
+def _provider_request(request, provider, key, timeout, *, catalogue=False):
+    """Observe existing requests without exposing credentials or consuming error bodies."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=_SSL_CTX) as response:
+            yield response
+    except urllib.error.HTTPError as exc:
+        status = _key_http_status(exc.code)
+        if provider == 'gemini' and exc.code in (400, 403):
+            try:
+                detail = exc.peek(4096).lower()
+                if any(marker in detail for marker in (b'api_key_invalid', b'api key not valid', b'api key expired', b'reported as leaked')):
+                    status = 'rejected'
+            except (AttributeError, OSError, ValueError):
+                pass
+        if not catalogue or status in ('rejected', 'denied'):
+            _note_key_status(provider, key, status)
+        raise
+    except (urllib.error.URLError, OSError) as exc:
+        if not catalogue:
+            timeout_error = isinstance(getattr(exc, 'reason', exc), TimeoutError)
+            _note_key_status(provider, key, 'timeout' if timeout_error else 'network')
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        if not catalogue:
+            _note_key_status(provider, key, 'response')
+        raise
+    else:
+        if not catalogue:
+            _note_key_status(provider, key, 'ok')
+
+
+def _secure_credential_status(cfg):
+    with _KEY_HEALTH_LOCK:
+        health = _KEY_HEALTH.copy()
+    slots = {provider: [] for provider in _KEY_PROVIDERS}
+    endpoints = [name for name, value in cfg['azure'].items()
+                 if name.startswith('endpoint') and value.strip()] if cfg.has_section('azure') else []
+    for provider, rows in slots.items():
+        for position, (name, key) in enumerate(_config_key_entries(cfg, provider)):
+            suffix = name[len('api_key'):]
+            index = int(suffix[1:]) if re.fullmatch(r'_[1-9][0-9]*', suffix) else None
+            if not key:
+                status = 'unreadable'
+            elif provider == 'azure' and (position >= len(endpoints) or
+                                          endpoints[position] not in ('endpoint' + suffix, 'endpoint')):
+                status = 'endpoint'
+            else:
+                status = health.get(_translation_model_identity(provider, key, ''), 'unknown')
+            rows.append({'index': index, 'status': status})
+    return {'providers': {p: bool(rows) for p, rows in slots.items()},
+            'counts': {p: len(rows) for p, rows in slots.items()}, 'slots': slots}
+
 
 _CFG = load_config()
 GEMINI_KEYS = _config_keys(_CFG, 'gemini')
@@ -674,7 +779,7 @@ class _TranslationGenerationBudget:
         http_status = None
         status, code, error_type, reason_type, retry_after = 'ok', None, None, None, None
         try:
-            with urllib.request.urlopen(request, timeout=timeout, context=_SSL_CTX) as response:
+            with _provider_request(request, provider, credential, timeout, catalogue=operation == 'list_models') as response:
                 http_status = getattr(response, 'status', 200)
                 payload = json.loads(response.read())
             if operation == 'generate':
@@ -691,6 +796,8 @@ class _TranslationGenerationBudget:
                         status, code = 'failed', 'PROVIDER_EMPTY_RESPONSE'
                 except (AttributeError, TypeError, IndexError, KeyError):
                     status, code = 'failed', 'PROVIDER_RESPONSE_ERROR'
+                if status == 'failed':
+                    _note_key_status(provider, credential, 'response')
             return payload
         except Exception as exc:
             status, error_type = 'failed', type(exc).__name__
@@ -775,9 +882,9 @@ def _list_gemini_models(key, budget=None):
     try:
         req = urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=' + key, headers={'User-Agent': UA_BROWSER})
         if budget:
-            data = budget.read_json(req, budget.timeout(3), 'gemini', operation='list_models')
+            data = budget.read_json(req, budget.timeout(3), 'gemini', operation='list_models', credential=key)
         else:
-            with urllib.request.urlopen(req, timeout=15, context=_SSL_CTX) as resp: data = json.loads(resp.read())
+            with _provider_request(req, 'gemini', key, 15, catalogue=True) as resp: data = json.loads(resp.read())
         available = [item.get('name', '').split('/', 1)[-1] for item in data.get('models', []) if 'generateContent' in item.get('supportedGenerationMethods', [])]
         def stable_version(model, tier):
             name = model.lower()
@@ -807,7 +914,7 @@ def _list_gemini_vision_models(key, timeout=15):
         return [model for model in cached[1] if not _vision_model_retired('gemini', model)]
     try:
         req = urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=' + urllib.parse.quote(key, safe=''), headers={'User-Agent': UA_BROWSER})
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+        with _provider_request(req, 'gemini', key, timeout, catalogue=True) as resp:
             data = json.loads(resp.read())
         ranked = []
         for item in data.get('models', []):
@@ -865,7 +972,7 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
                 if budget:
                     payload = budget.read_json(req, request_timeout, 'gemini', model, credential=key)
                 else:
-                    with urllib.request.urlopen(req, timeout=request_timeout, context=_SSL_CTX) as response:
+                    with _provider_request(req, 'gemini', key, request_timeout) as response:
                         payload = json.loads(response.read())
                 if translation:
                     _translation_record_model_result('gemini', key, model, budget.expected_translation_ids,
@@ -902,7 +1009,7 @@ def _gemini_generate_json(body, keys=None, timeout=150, budget=None, *, vision=F
 def _read_groq_catalogue(key, timeout):
     req = urllib.request.Request('https://api.groq.com/openai/v1/models',
                                  headers={'Authorization': 'Bearer ' + key, 'User-Agent': UA_BROWSER})
-    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as response:
+    with _provider_request(req, 'groq', key, timeout, catalogue=True) as response:
         models = json.loads(response.read())['data']
     if not isinstance(models, list):
         raise ValueError('Catálogo de Groq inválido')
@@ -1013,7 +1120,7 @@ def _list_groq_vision_models(key, timeout=15):
         return [model for model in cached[1] if not _vision_model_retired('groq', model)]
     try:
         req = urllib.request.Request('https://api.groq.com/openai/v1/models', headers={'Authorization': 'Bearer ' + key, 'User-Agent': UA_BROWSER})
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+        with _provider_request(req, 'groq', key, timeout, catalogue=True) as resp:
             data = json.loads(resp.read())
         available = [item for item in data.get('data', []) if item.get('active') is not False
                      and 'image' in item.get('input_modalities', [])
@@ -1243,7 +1350,7 @@ def _openai_generate_json(provider, keys, endpoint, models, prompt, temperature,
                 if budget:
                     payload = budget.read_json(request, request_timeout, provider, model, credential=key)
                 else:
-                    with urllib.request.urlopen(request, timeout=request_timeout, context=_SSL_CTX) as response: payload = json.loads(response.read())
+                    with _provider_request(request, provider, key, request_timeout) as response: payload = json.loads(response.read())
                 choices = (payload.get('choices') or [{}]) if translation else payload.get('choices', [{}])
                 text = choices[0].get('message', {}).get('content', '')
                 if translation:
@@ -2995,10 +3102,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
         if self.path == '/api/pdf/ocr/status':
             return self._ocr_status()
         if self.path == '/api/secure-credentials/status':
-            cfg = load_config()
-            providers = ('gemini', 'groq', 'azure', 'fishaudio', 'mistral', 'huggingface', 'openrouter', 'nvidia')
-            counts = {p: len(_config_keys(cfg, p)) for p in providers}
-            return self._send_json(200, {'providers': {p: bool(counts[p]) for p in providers}, 'counts': counts})
+            return self._send_json(200, _secure_credential_status(load_config()))
 
         # Proxy para Google Fonts / gstatic (evita CORS en localhost)
         if self.path.startswith('/gfonts?'):
@@ -3526,6 +3630,18 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 return self._save_config()
             if self.path == '/api/secure-credentials':
                 return self._save_secure_credential()
+            if self.path == '/api/secure-credentials/result':
+                if content_length > 128:
+                    return self._send_json(400, {'ok': False})
+                data = json.loads(self._read_body())
+                if not isinstance(data, dict) or type(data.get('code')) is not int or not isinstance(data.get('ref'), str):
+                    return self._send_json(400, {'ok': False})
+                with _KEY_HEALTH_LOCK:
+                    identity = _KEY_REPORTS.get(data['ref'])
+                if not identity:
+                    return self._send_json(404, {'ok': False})
+                _publish_key_status(identity, _key_http_status(data['code']))
+                return self._send_json(200, {'ok': True})
             if self.path == '/api/secure-credentials/delete':
                 return self._delete_secure_credential()
             if self.path == '/api/ai/generate-json':
@@ -3875,14 +3991,13 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             provider = data.get('provider', '').strip().lower()
             key = data.get('key', '').strip()
             endpoint = data.get('endpoint', '').strip()
-            allowed = {'gemini', 'groq', 'azure', 'fishaudio', 'mistral', 'huggingface', 'openrouter', 'nvidia'}
-            if provider not in allowed or not key:
+            if provider not in _KEY_PROVIDERS or not key:
                 return self._send_error(400, 'Proveedor o clave inválidos')
             cfg = load_config()
             if not cfg.has_section(provider): cfg.add_section(provider)
             existing = _config_keys(cfg, provider)
             if key in existing:
-                return self._send_json(200, {'ok': True, 'count': len(existing), 'duplicate': True})
+                return self._send_json(200, _credential_saved(provider, key, len(existing), duplicate=True))
             indexes = [int(k.rsplit('_', 1)[-1]) for k, _ in cfg.items(provider) if k.startswith('api_key_') and k.rsplit('_', 1)[-1].isdigit()]
             index = max(indexes, default=0) + 1
             cfg.set(provider, f'api_key_{index}', _protect_secret(key))
@@ -3890,7 +4005,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 cfg.set(provider, f'endpoint_{index}', endpoint)
             with open(get_config_path(), 'w', encoding='utf-8') as f: cfg.write(f)
             self._reload_credentials()
-            return self._send_json(200, {'ok': True, 'count': len(existing) + 1})
+            return self._send_json(200, _credential_saved(provider, key, len(existing) + 1))
         except Exception as e:
             return self._send_json(500, {'error': str(e)})
 
@@ -4409,7 +4524,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 
             url = f'https://api.fish.audio/model?page_size=100&self={self_param}'
             req = urllib.request.Request(url, headers=headers, method='GET')
-            with urllib.request.urlopen(req, context=_SSL_CTX, timeout=15) as resp:
+            with _provider_request(req, 'fishaudio', api_key, 15, catalogue=True) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 
             items = data.get('items', [])
@@ -4479,7 +4594,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
             
             req = urllib.request.Request('https://api.fish.audio/v1/tts', data=payload, headers=headers, method='POST')
             try:
-                with urllib.request.urlopen(req, context=_SSL_CTX, timeout=60) as resp:
+                with _provider_request(req, 'fishaudio', api_key, 60) as resp:
                     audio_bytes = resp.read()
             except urllib.error.HTTPError as he:
                 err_content = he.read().decode('utf-8', errors='replace')
@@ -4495,7 +4610,7 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                             'model': 's2.1-pro'
                         }
                         req_retry = urllib.request.Request('https://api.fish.audio/v1/tts', data=payload, headers=headers_retry, method='POST')
-                        with urllib.request.urlopen(req_retry, context=_SSL_CTX, timeout=60) as resp_retry:
+                        with _provider_request(req_retry, 'fishaudio', api_key, 60) as resp_retry:
                             audio_bytes = resp_retry.read()
                             return self._send_raw(200, audio_bytes, 'audio/mpeg')
                     except Exception as retry_err:
@@ -5186,9 +5301,9 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 req = urllib.request.Request(url, data=body, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': UA_BROWSER})
                 try:
                     timeout = min(12, max(1, vision_deadline - time.monotonic())) if vision_deadline else 30
-                    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-                        print(f"[Proxy Gemini] Éxito con clave: ...{key[-6:] if len(key) > 6 else ''}")
-                        return self._send_raw(200, resp.read())
+                    with _provider_request(req, 'gemini', key, timeout) as resp:
+                        result = resp.read()
+                    return self._send_raw(200, result)
                 except urllib.error.HTTPError as e:
                     last_err, last_err_content = e, e.read()
                     if auto_vision and _vision_model_gone(e.code, last_err_content) and candidate.startswith('models/'):
@@ -5255,9 +5370,9 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 req = urllib.request.Request(url, data=request_body, method='POST', headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json', 'User-Agent': UA_BROWSER})
                 try:
                     timeout = min(15, max(1, vision_deadline - time.monotonic())) if vision_deadline else 30
-                    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-                        print(f"[Proxy Groq] Éxito con clave: ...{key[-6:] if len(key) > 6 else ''}")
-                        return self._send_raw(200, resp.read())
+                    with _provider_request(req, 'groq', key, timeout) as resp:
+                        result = resp.read()
+                    return self._send_raw(200, result)
                 except urllib.error.HTTPError as e:
                     last_err, last_err_content = e, e.read()
                     if is_vision and _vision_model_gone(e.code, last_err_content):
@@ -5364,15 +5479,14 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
                 analyze_url = f'{endpoint}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30'
                 req = urllib.request.Request(analyze_url, data=pdf_bytes,
                     headers={'Ocp-Apim-Subscription-Key': api_key, 'Content-Type': 'application/pdf'}, method='POST')
-                ctx = _SSL_CTX
-                with urllib.request.urlopen(req, context=ctx, timeout=12) as resp:
+                with _provider_request(req, 'azure', api_key, 12) as resp:
                     op_url = resp.headers.get('Operation-Location', '')
                 if not op_url: return
                 result = None
                 for _ in range(6):
                     time.sleep(1.5)
                     pr = urllib.request.Request(op_url, headers={'Ocp-Apim-Subscription-Key': api_key}, method='GET')
-                    with urllib.request.urlopen(pr, context=ctx, timeout=10) as r:
+                    with _provider_request(pr, 'azure', api_key, 10) as r:
                         result = _json.loads(r.read())
                     if result.get('status') == 'succeeded': break
                     elif result.get('status') in ('failed','canceled'): return
@@ -5666,8 +5780,7 @@ INSTRUCCIONES:
                     data=body_groq, method='POST',
                     headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {key}'}
                 )
-                ctx = _SSL_CTX
-                with urllib.request.urlopen(req_g, context=ctx, timeout=30) as r:
+                with _provider_request(req_g, 'groq', key, 30) as r:
                     gd = _json.loads(r.read())
                 raw = gd.get('choices',[{}])[0].get('message',{}).get('content','')
                 s = raw.find('{'); e = raw.rfind('}')
@@ -5689,8 +5802,7 @@ INSTRUCCIONES:
                     data=body_or, method='POST',
                     headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {openrouter_api_key_body}'}
                 )
-                ctx = _SSL_CTX
-                with urllib.request.urlopen(req_or, context=ctx, timeout=30) as r:
+                with _provider_request(req_or, 'openrouter', openrouter_api_key_body, 30) as r:
                     gd = _json.loads(r.read())
                 raw = gd.get('choices',[{}])[0].get('message',{}).get('content','')
                 s = raw.find('{'); e = raw.rfind('}')
@@ -5812,8 +5924,7 @@ INSTRUCCIONES:
             method='POST'
         )
         try:
-            ctx = _SSL_CTX
-            with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+            with _provider_request(req, 'azure', api_key, 30) as resp:
                 operation_url = resp.headers.get('Operation-Location', '')
         except urllib.error.HTTPError as e:
             body = e.read().decode('utf-8', errors='replace')
@@ -5834,8 +5945,7 @@ INSTRUCCIONES:
                 method='GET'
             )
             try:
-                ctx = _SSL_CTX
-                with urllib.request.urlopen(poll_req, context=ctx, timeout=15) as r:
+                with _provider_request(poll_req, 'azure', api_key, 15) as r:
                     result = json.loads(r.read().decode('utf-8'))
             except Exception as e:
                 return self._send_error(502, f'Error en polling Azure: {e}')

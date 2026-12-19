@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.58';
+const ALIOTH_VERSION = '3.2.59';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.59',
+        date: '2026-12-19',
+        items: [{ type: 'improve', text: 'Preferencias muestra qué claves de API tuvieron problemas en esta sesión y distingue los rechazos de los límites de uso y los errores de conexión.' }]
+    },
     {
         version: '3.2.58',
         date: '2026-12-19',

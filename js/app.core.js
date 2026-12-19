@@ -4,6 +4,18 @@
 
 if (!window.app) window.app = {};
 const app = window.app;
+const keyProviders = {
+    gemini: 'Google Gemini', groq: 'Groq', mistral: 'Mistral AI', azure: 'Azure Document Intelligence',
+    huggingface: 'HuggingFace', openrouter: 'OpenRouter', nvidia: 'NVIDIA NIM', fishaudio: 'BigFish (Fish Audio)'
+};
+const keyStatusLabels = {
+    unknown: 'Sin comprobar', ok: 'Último uso correcto', rejected: 'Clave rechazada. Revisa o sustituye la clave.',
+    denied: 'Acceso denegado. Revisa los permisos.', billing: 'Revisa el saldo o la facturación.',
+    quota: 'Límite de uso alcanzado. Revisa la cuota.', timeout: 'Tiempo de espera agotado.',
+    network: 'Error de conexión.', service: 'Servicio no disponible.', resource: 'Modelo o recurso no disponible.',
+    request: 'Solicitud rechazada.', response: 'Respuesta no válida.',
+    unreadable: 'No se pudo leer la clave. Vuelve a guardarla.', endpoint: 'Revisa el endpoint asociado a esta clave.'
+};
 
 // Diagnóstico temporal para zoom y edición real. El marcador permite confirmar
 // desde consola que la ventana cargó exactamente esta revisión de los scripts.
@@ -2858,6 +2870,9 @@ _result
                         if (!event.data) return;
                         try {
                             const data = JSON.parse(event.data);
+                            if (data.action === 'credential_status' && document.getElementById('preferences-modal')?.style.display === 'flex') {
+                                this._refreshSecureKeyStatus();
+                            }
                             if (data.action === 'reload') {
                                 location.reload();
                                 return;
@@ -3029,6 +3044,7 @@ _result
 
                 // Switch to active tab
                 this.switchPreferencesTab(tabId || 'pref-general');
+                if (tabId !== 'pref-apikeys') this._syncAllApiKeyFieldsAndButtons();
 
                 // Load stats for Data Tab
                 try {
@@ -3056,9 +3072,6 @@ _result
                 const curLang = this.getCurrentLanguage ? this.getCurrentLanguage() : (localStorage.getItem('app_language') || 'es');
                 const langSelect = document.getElementById('pref-app-language');
                 if (langSelect) langSelect.value = curLang;
-
-                // Sync API Keys
-                this._syncAllApiKeyFieldsAndButtons();
 
                 // Sync General Preferences
                 const autosaveEnabled = localStorage.getItem('alioth_autosave_enabled') === 'true';
@@ -3162,47 +3175,79 @@ _result
             },
 
             _syncAllApiKeyFieldsAndButtons: function () {
-                const providers = ['gemini', 'groq', 'mistral', 'azure', 'huggingface', 'openrouter', 'nvidia', 'fishaudio'];
-                providers.forEach(p => {
-                    if (p === 'azure') {
-                        const epInp = document.getElementById('pref-azure-endpoint');
-                        const keyInp = document.getElementById('pref-azure-key');
-                        if (epInp) epInp.value = '';
-                        if (keyInp) keyInp.value = '';
-                    } else {
-                        const inp = document.getElementById(`pref-${p}-key`);
-                        if (inp) inp.value = '';
-                    }
-                    this._updateApiKeyButtonState(p);
-                });
+                const endpoint = document.getElementById('pref-azure-endpoint');
+                if (endpoint) endpoint.value = '';
+                for (const provider of Object.keys(keyProviders)) {
+                    const input = document.getElementById(`pref-${provider}-key`);
+                    if (input) input.value = '';
+                    this._updateApiKeyButtonState(provider);
+                }
                 this._refreshSecureKeyStatus();
             },
 
             _refreshSecureKeyStatus: async function () {
+                const request = this._keyStatusRequest = (this._keyStatusRequest || 0) + 1;
+                const showNotice = (text, message) => {
+                    const badge = document.getElementById('pref-key-badge');
+                    badge.textContent = text;
+                    badge.title = message;
+                    badge.setAttribute('aria-label', message);
+                    document.getElementById('pref-key-notice').textContent = message;
+                };
                 try {
                     const response = await fetch('/api/secure-credentials/status');
-                    if (!response.ok) return;
-                    this._secureKeyStatus = await response.json();
-                    window.AliothSecureKeys = this._secureKeyStatus.providers || {};
-                    ['gemini', 'groq', 'mistral', 'azure', 'huggingface', 'openrouter', 'nvidia', 'fishaudio'].forEach(provider => {
+                    const data = response.ok && await response.json();
+                    if (request !== this._keyStatusRequest) return;
+                    if (!data?.providers || !data.slots) throw new Error();
+                    this._secureKeyStatus = data;
+                    window.AliothSecureKeys = data.providers;
+                    let count = 0;
+                    const affected = [];
+                    for (const [provider, name] of Object.entries(keyProviders)) {
                         this._updateApiKeyButtonState(provider);
-                        this._renderSecureKeySlots(provider);
-                    });
-                } catch (_) {}
+                        const issues = this._renderSecureKeySlots(provider, data.slots[provider] || []);
+                        if (issues) affected.push(name);
+                        count += issues;
+                    }
+                    const message = count ? `${count === 1 ? '1 clave con aviso' : count + ' claves con avisos'} en ${affected.join(', ')}.` : '';
+                    showNotice(count ? String(count) : '', message);
+                } catch (_) {
+                    if (request !== this._keyStatusRequest) return;
+                    showNotice('!', 'No se pudo consultar el estado de las claves. Vuelve a abrir API Keys para reintentar.');
+                    document.querySelectorAll('.pref-secure-key-slots').forEach(el => el.replaceChildren());
+                }
             },
 
-            _renderSecureKeySlots: function (provider) {
+            _renderSecureKeySlots: function (provider, rows) {
                 const input = document.getElementById(`pref-${provider}-key`);
                 const card = input?.closest('.pref-key-card');
-                if (!card) return;
-                const count = Number(this._secureKeyStatus?.counts?.[provider] || 0);
+                if (!card) return 0;
                 let slots = card.querySelector('.pref-secure-key-slots');
                 if (!slots) {
                     slots = document.createElement('div');
                     slots.className = 'pref-secure-key-slots';
                     input.closest('.pref-key-input-row').after(slots);
                 }
-                slots.innerHTML = count ? Array.from({ length: count }, (_, i) => `<span><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Clave ${i + 1} guardada</span><button type="button" title="Eliminar clave ${i + 1}" onclick="app.deleteIndividualKey('${provider}', ${i + 1})">×</button>`).join('') : '';
+                let issues = 0;
+                slots.replaceChildren();
+                for (const { index, status } of rows) {
+                    const issue = status !== 'ok' && status !== 'unknown';
+                    if (issue) issues++;
+                    const row = document.createElement('span');
+                    const label = index == null ? 'Clave principal' : `Clave ${index}`;
+                    row.className = issue ? 'key-warning' : status === 'ok' ? 'key-ok' : '';
+                    row.textContent = `${label} · ${keyStatusLabels[status] || 'Estado no disponible'}`;
+                    if (Number.isSafeInteger(index) && index > 0) {
+                        const remove = document.createElement('button');
+                        remove.type = 'button';
+                        remove.title = `Eliminar clave ${index} de ${keyProviders[provider]}`;
+                        remove.setAttribute('aria-label', remove.title);
+                        remove.textContent = '×';
+                        remove.onclick = () => this.deleteIndividualKey(provider, index);
+                        row.append(remove);
+                    }
+                    slots.append(row);
+                }
                 let toggle = card.querySelector('.pref-key-collapse');
                 if (!toggle) {
                     toggle = document.createElement('button');
@@ -3211,15 +3256,16 @@ _result
                     card.querySelector('.pref-key-card-header')?.append(toggle);
                 }
                 if (!card.dataset.keysCollapseSet) {
-                    card.dataset.keysCollapsed = count > 1 ? 'true' : 'false';
+                    card.dataset.keysCollapsed = rows.length > 1 ? 'true' : 'false';
                     card.dataset.keysCollapseSet = 'true';
                 }
                 this._applyApiKeyCardState(card, toggle);
+                return issues;
             },
 
             _applyApiKeyCardState: function (card, toggle) {
                 const collapsed = card.dataset.keysCollapsed === 'true';
-                card.querySelectorAll('.pref-key-input-row, .pref-secure-key-slots').forEach(el => { el.style.display = collapsed ? 'none' : ''; });
+                card.querySelectorAll('.pref-key-input-row').forEach(el => { el.style.display = collapsed ? 'none' : ''; });
                 if (toggle) {
                     toggle.setAttribute('aria-expanded', String(!collapsed));
                     toggle.title = collapsed ? 'Expandir sección' : 'Contraer sección';
@@ -3239,25 +3285,12 @@ _result
                 if (!btn) return;
 
                 const stored = !!(this._secureKeyStatus?.providers?.[provider] || window.AliothSecureKeys?.[provider]);
-                let isLinked = false;
-                if (provider === 'azure') {
-                    const keyInp = document.getElementById('pref-azure-key');
-                    const keyVal = keyInp ? keyInp.value.trim() : '';
-                    isLinked = !keyVal && stored;
+                if (stored) {
+                    btn.removeAttribute('data-i18n');
+                    btn.textContent = 'Agregar';
                 } else {
-                    const inp = document.getElementById(`pref-${provider}-key`);
-                    const keyVal = inp ? inp.value.trim() : '';
-                    isLinked = !keyVal && stored;
-                }
-
-                if (isLinked) {
-                    btn.classList.add('linked');
-                    btn.setAttribute('data-i18n', 'btn_linked');
-                    btn.textContent = this.t ? this.t('btn_linked', 'Vinculado') : 'Vinculado';
-                } else {
-                    btn.classList.remove('linked');
                     btn.setAttribute('data-i18n', 'btn_link');
-                    btn.textContent = stored ? 'Agregar' : (this.t ? this.t('btn_link', 'Vincular') : 'Vincular');
+                    btn.textContent = this.t ? this.t('btn_link', 'Vincular') : 'Vincular';
                 }
             },
 
@@ -3266,17 +3299,7 @@ _result
             },
 
             saveIndividualKey: async function (provider) {
-                const names = {
-                    gemini: 'Google Gemini',
-                    groq: 'Groq',
-                    mistral: 'Mistral AI',
-                    azure: 'Azure Document Intelligence',
-                    huggingface: 'HuggingFace',
-                    openrouter: 'OpenRouter',
-                    nvidia: 'NVIDIA NIM',
-                    fishaudio: 'BigFish (Fish Audio)'
-                };
-                const name = names[provider] || provider;
+                const name = keyProviders[provider] || provider;
                 let key = '';
                 let endpoint = '';
 
@@ -3321,12 +3344,15 @@ _result
                     }
                 }
 
+                delete this[provider + 'ReportId'];
                 try {
                     const response = await fetch('/api/secure-credentials', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ provider, key, endpoint })
                     });
                     if (!response.ok) throw new Error('No se pudo guardar la clave de forma segura.');
+                    const { reportId } = await response.json();
+                    if (reportId && this[provider + 'ApiKey'] === key) this[provider + 'ReportId'] = reportId;
                     localStorage.removeItem(provider + '_api_key');
                     if (provider === 'azure') { localStorage.removeItem('azure_api_key'); localStorage.removeItem('azure_endpoint'); }
                     if (provider === 'fishaudio') localStorage.removeItem('alioth_tts_key_fishaudio');
@@ -3339,21 +3365,11 @@ _result
                 if (input) input.value = '';
                 await this._refreshSecureKeyStatus();
                 this._updateApiKeyButtonState(provider);
-                this.showToast(`✅ Clave de API de ${name} vinculada correctamente.`);
+                this.showToast(`✅ Clave de API de ${name} guardada.`);
             },
 
             deleteIndividualKey: async function (provider, index = null) {
-                const names = {
-                    gemini: 'Google Gemini',
-                    groq: 'Groq',
-                    mistral: 'Mistral AI',
-                    azure: 'Azure Document Intelligence',
-                    huggingface: 'HuggingFace',
-                    openrouter: 'OpenRouter',
-                    nvidia: 'NVIDIA NIM',
-                    fishaudio: 'BigFish (Fish Audio)'
-                };
-                const name = names[provider] || provider;
+                const name = keyProviders[provider] || provider;
                 try {
                     const response = await fetch('/api/secure-credentials/delete', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider, ...(index ? { index } : {}) })

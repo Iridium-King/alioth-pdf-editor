@@ -2,6 +2,10 @@
             var _isProxy = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost' || window.location.hostname === 'alioth.localhost');
             if (!_isProxy) return;
             var _orig = window.fetch;
+            const directProviders = {
+                'api.mistral.ai': 'mistral', 'api-inference.huggingface.co': 'huggingface',
+                'openrouter.ai': 'openrouter', 'integrate.api.nvidia.com': 'nvidia'
+            };
             window.fetch = function (url, opts) {
                 var u = String(url);
                 var isAiRequest = /generativelanguage\.googleapis\.com|api\.groq\.com|api\.mistral\.ai|api-inference\.huggingface\.co|openrouter\.ai|integrate\.api\.nvidia\.com|api\.openai\.com|api\.elevenlabs\.io|\/groq\/|\/api\/ai\/chat(?:\?|$)|\/api\/tts|\/data-extract|convert-pdf-to-.*-ai/.test(u);
@@ -17,6 +21,23 @@
                 if (u.startsWith('https://api.groq.com/')) {
                     var groqPath = '/groq' + u.replace('https://api.groq.com', '');
                     return _orig(window.location.origin + groqPath, opts);
+                }
+                if (isAiRequest && u.startsWith('https://') && opts?.headers?.Authorization) {
+                    const provider = directProviders[new URL(u).hostname];
+                    const ref = provider && window.app?.[provider + 'ReportId'];
+                    if (ref && opts.headers.Authorization === 'Bearer ' + window.app[provider + 'ApiKey']) {
+                        const report = code => _orig('/api/secure-credentials/result', {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ ref, code })
+                        }).catch(() => {});
+                        return _orig(url, opts).then(response => {
+                            report(response.status);
+                            return response;
+                        }, error => {
+                            if (error.name !== 'AbortError') report(error.name === 'TimeoutError' ? 408 : 0);
+                            throw error;
+                        });
+                    }
                 }
                 // Google Fonts CSS y gstatic → proxy local (evita CORS en localhost)
                 if (u.startsWith('https://fonts.googleapis.com/') || u.startsWith('https://fonts.gstatic.com/')) {
@@ -37,7 +58,12 @@
                 if (!key) continue;
                 try {
                     const r = await fetch('/api/secure-credentials', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider, key }) });
-                    if (r.ok) { localStorage.removeItem(provider + '_api_key'); if (provider === 'fishaudio') localStorage.removeItem('alioth_tts_key_fishaudio'); }
+                    if (r.ok) {
+                        localStorage.removeItem(provider + '_api_key');
+                        if (provider === 'fishaudio') localStorage.removeItem('alioth_tts_key_fishaudio');
+                        const { reportId } = await r.json();
+                        if (reportId && window.app?.[provider + 'ApiKey'] === key) window.app[provider + 'ReportId'] = reportId;
+                    }
                 } catch (_) {}
             }
             const azureKey = localStorage.getItem('azure_api_key');

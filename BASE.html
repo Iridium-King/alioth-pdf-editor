@@ -96,7 +96,7 @@
     <link rel="preload" href="fonts/standard_fonts/ARIALNB.TTF" as="font" type="font/ttf" crossorigin>
     <link rel="stylesheet" href="css/fonts.css?v=3.2.29">
     <link rel="stylesheet" href="css/app.css?v=appearance-2">
-    <link rel="stylesheet" href="css/components.css?v=appearance-1">
+    <link rel="stylesheet" href="css/components.css?v=3.2.59">
     <link rel="stylesheet" href="css/app.chrome.css?v=appearance-2">
     <style>
         /* Zoom bajo paneles en h-layout — paneles tienen z-index:9999 */
@@ -124,7 +124,7 @@
          PROXY INTERCEPTOR - Redirige llamadas AI a servidor local
          Activo solo cuando se ejecuta desde localhost (proxy Python)
          ============================================================ -->
-    <script src="js/init.js"></script>
+    <script src="js/init.js?v=3.2.59"></script>
 
     <!-- ============================================================
          PYTHON ENGINE - Bridge & Gestor (Pyodide carga On-Demand)
@@ -2938,6 +2938,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
                     <button class="pref-tab-btn" onclick="app.switchPreferencesTab('pref-apikeys')">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
                         <span data-i18n="pref_tab_apikeys_short">API Keys</span>
+                        <span id="pref-key-badge" role="status"></span>
                     </button>
                     <button class="pref-tab-btn" onclick="app.switchPreferencesTab('pref-data')">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
@@ -3057,7 +3058,8 @@ Arrastra para seleccionar el área · Esc para cancelar">
                 <div id="pref-apikeys" class="pref-pane">
                     <div class="pref-pane-header">
                         <h4>Administración de API Keys</h4>
-                        <p>Vincula tus propias credenciales para el asistente de IA. Se almacenan de forma local y segura.</p>
+                        <p>Las claves se guardan localmente. El estado refleja el último uso de cada clave en esta sesión.</p>
+                        <div id="pref-key-notice" role="status"></div>
                     </div>
 
                     <form class="pref-keys-container" autocomplete="off" onsubmit="return false;">
@@ -5332,7 +5334,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
         <script>window.i18n.setLanguage(window.i18n.getCurrentLanguage());</script>
-    <script type="module" src="js/main.js?v=3.2.58"></script>
+    <script type="module" src="js/main.js?v=3.2.59"></script>
     <!-- MODAL PROPIEDADES CAMPO -->
     <div id="properties-modal"
         style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.54); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(4px);">
