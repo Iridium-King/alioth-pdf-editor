@@ -22,7 +22,14 @@ jobs:
       - name: Regresion Python
         run: ./.build-python/python.exe -m unittest discover -s HERRAMIENTAS_DEV/tests -p 'test_*.py'
       - name: Regresion JavaScript
-        run: node --test HERRAMIENTAS_DEV/tests/*.test.cjs HERRAMIENTAS_DEV/tests/regression.test.js
+        run: |
+          # Keep file isolation without forwarding test logs through Node's binary IPC.
+          $tests = Get-ChildItem -File HERRAMIENTAS_DEV/tests/*.test.cjs, HERRAMIENTAS_DEV/tests/regression.test.js -ErrorAction Stop
+          foreach ($file in $tests) {
+            Write-Host $file.Name
+            node $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Publicar exclusivamente portable de Distribucion sin firma privada
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

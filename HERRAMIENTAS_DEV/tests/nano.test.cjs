@@ -15,8 +15,7 @@ function fixture() {
       focus() { env.document.activeElement = this; }, contains(target) { return target === this; },
       setAttribute(key, value) { this[key] = value; }, scrollIntoView() {}, append() {} };
   }
-  const env = { app: {}, window: null, AbortController, AbortSignal, crypto, performance,
-    console: { ...console, log() {} },
+  const env = { app: {}, window: null, AbortController, AbortSignal, crypto, performance, console,
     document: { getElementById: get, addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
       createElement: () => get('retry') },
     __appReady: true, aliothLegal: { isAiEnabled: () => true }, isSecureContext: true,
