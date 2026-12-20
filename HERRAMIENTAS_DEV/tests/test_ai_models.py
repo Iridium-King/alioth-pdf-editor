@@ -59,11 +59,12 @@ class ModelChecks(unittest.TestCase):
         first, second = self.rows()
         models = first['models']
         self.assertEqual(models['vision']['model'], 'gemini-3.8-flash')
-        self.assertEqual(models['vision']['previous'], 'gemini-3.7-flash')
-        self.assertEqual(models['chat']['model'], 'gemini-4-neon')
-        self.assertEqual(models['translation']['backup'], 'gemini-3.8-flash')
+        self.assertFalse(models['vision']['previous'])
+        self.assertEqual(models['chat']['model'], 'gemini-3.8-flash')
+        self.assertEqual(models['translation']['backup'], 'gemini-4-neon')
+        self.assertIn('pago', models['translation']['backupWarning'])
         self.assertNotIn('models', second)
-        self.assertEqual(proxy._list_gemini_models('fake-a'), ['gemini-4-neon', 'gemini-3.8-flash'])
+        self.assertEqual(proxy._list_gemini_models('fake-a'), ['gemini-3.8-flash', 'gemini-4-neon'])
         self.assertEqual(proxy._list_gemini_vision_models('fake-a'), ['gemini-3.8-flash'])
         self.assertIn('pageToken=x%26y', self.opener.open.call_args.args[0].full_url)
         for call in self.opener.open.call_args_list:
@@ -72,6 +73,40 @@ class ModelChecks(unittest.TestCase):
             self.assertNotIn('fake-', request.full_url)
             self.assertIsNone(request.data)
         self.send.assert_not_called()
+
+    def test_helium_before_hydrogen_and_flash_only_when_compatible(self):
+        items = [gemini(name) for name in ('gemini-4-carbon', 'gemini-4-neon', 'gemini-3.6-flash',
+                                           'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-helium')]
+        groups, notices = select('gemini', items)
+        for models in groups.values():
+            self.assertEqual(models[:4], ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash'])
+        self.assertIn('pago', notices['gemini-4-neon'])
+        self.assertNotIn('gemini-4-neon', DEFAULTS['gemini'])
+        items[-1]['inputModalities'] = ['TEXT']
+        self.assertEqual(select('gemini', items)[0]['vision'][0], 'gemini-4-hydrogen')
+        items[-1]['active'] = False
+        self.assertEqual(select('gemini', items)[0]['chat'][0], 'gemini-4-hydrogen')
+
+    def test_gemini_limits_show_only_provider_evidence_and_respect_delay(self):
+        proxy._cache_models('gemini', 'fake-a', [gemini('gemini-helium'), gemini('gemini-4-hydrogen')])
+        payload = {'error': {'message': 'fake-private', 'details': [
+            {'violations': [{'quotaId': 'GenerateContentInputTokensPerMinutePerProjectPerModel'}]},
+            {'retryDelay': '71.2s'}]}}
+        self.opener.open.side_effect = urllib.error.HTTPError('mock', 429, 'mock', {}, response(payload))
+        result = self.check(task='chat', expectedModel='gemini-helium')
+        self.assertEqual(result['tests']['chat']['limitKind'], 'tokens')
+        self.assertNotIn('fake-private', json.dumps(result))
+        self.assertEqual(result['models']['chat']['model'], 'gemini-4-hydrogen')
+        self.assertEqual(result['models']['chat']['retryAfter'], 72)
+        self.assertEqual(json.loads(self.opener.open.call_args.args[0].data)['generationConfig']['thinkingConfig'],
+                         {'thinkingLevel': 'minimal'})
+        self.opener.open.assert_called_once()
+        self.assertEqual(proxy._gemini_limit(b'{"error":{"message":"quota exceeded, limit: 0"}}'), ('zero', 0))
+        self.assertEqual(proxy._gemini_limit(b'{"error":{"message":"RESOURCE_EXHAUSTED"}}'), ('', 0))
+        self.assertEqual(proxy._gemini_limit(b'not-json'), ('', 0))
+        for suffix, kind in [('Day', 'day'), ('Minute', 'minute')]:
+            payload['error']['details'][0]['violations'][0]['quotaId'] = 'RequestsPer' + suffix
+            self.assertEqual(proxy._gemini_limit(json.dumps(payload)), (kind, 72))
 
     def test_no_compatible_model_never_generates_or_invents_defaults(self):
         self.opener.open.return_value = response({'models': [gemini('gemini-embedding-2'), gemini('gemini-4-image'),
@@ -107,23 +142,99 @@ class ModelChecks(unittest.TestCase):
 
     def test_retired_on_generation_retries_same_key_and_does_not_ban_another(self):
         for key in ('fake-a', 'fake-b'):
-            proxy._cache_models('gemini', key, [gemini('gemini-4-neon'), gemini('gemini-3.8-flash')])
+            proxy._cache_models('gemini', key, [gemini('gemini-helium'), gemini('gemini-3.8-flash')])
         self.send.side_effect = [failure(400, 'model_decommissioned'),
             response({'candidates': [{'content': {'parts': [{'text': 'OK'}]}}]})]
         self.assertEqual(proxy._gemini_generate_json(b'{}', ['fake-a'], vision=True)[1], 'gemini-3.8-flash')
         a, b = self.rows()
-        self.assertEqual(a['models']['vision']['previous'], 'gemini-4-neon')
-        self.assertEqual(b['models']['vision']['model'], 'gemini-4-neon')
+        self.assertEqual(a['models']['vision']['previous'], 'gemini-helium')
+        self.assertEqual(b['models']['vision']['model'], 'gemini-helium')
         self.assertTrue(all(call.args[0].get_header('X-goog-api-key') == 'fake-a' for call in self.send.call_args_list))
 
+    def test_probe_timeout_changes_only_one_task_and_verified_backup_is_used(self):
+        first, backup = 'gemini-helium', 'gemini-4-hydrogen'
+        clock = self.enterContext(patch.object(proxy.time, 'monotonic', return_value=100))
+        for key in ('fake-a', 'fake-b'):
+            proxy._cache_models('gemini', key, [gemini(first), gemini(backup)])
+        self.opener.open.side_effect = [TimeoutError(),
+            response({'candidates': [{'content': {'parts': [{'text': 'hola'}]}}]})]
+        result = self.check(task='translation', expectedModel=first)
+        self.assertEqual(result['checkStatus'], 'timeout')
+        self.assertEqual(result['tests']['translation']['model'], first)
+        self.assertEqual(result['models']['translation']['model'], backup)
+        self.assertTrue(result['models']['translation']['temporary'])
+        self.assertEqual(result['models']['translation']['retryAfter'], 60)
+        self.assertEqual(result['models']['vision']['model'], first)
+        self.assertEqual(self.rows()[1]['models']['translation']['model'], first)
+        self.assertEqual(self.check(409, task='translation', expectedModel=first)['error'], 'MODEL_CHANGED')
+        self.opener.open.assert_called_once()
+        self.assertEqual(self.check(task='translation', expectedModel=backup)['checkStatus'], 'responded')
+        clock.return_value = 162
+        self.assertEqual(self.rows()[0]['models']['translation']['model'], backup)
+        self.send.side_effect = [response({'candidates': [{'content': {'parts': [{'text': 'texto'}]}}]})]
+        self.assertEqual(proxy._gemini_generate_json(b'{}', ['fake-a'], translation=True)[1], backup)
+        self.send.assert_called_once()
+        clock.return_value = 1001
+        self.assertEqual(self.check(409, task='translation', expectedModel=backup)['error'], 'MODEL_CHANGED')
+        self.assertEqual(self.opener.open.call_count, 2)
+
+    def test_quota_pause_covers_model_across_functions_and_respects_retry_after(self):
+        clock = self.enterContext(patch.object(proxy.time, 'monotonic', return_value=100))
+        first, backup = 'gemini-helium', 'gemini-4-hydrogen'
+        proxy._cache_models('gemini', 'fake-a', [gemini(first), gemini(backup)])
+        error = failure(429, 'quota')
+        error.headers['Retry-After'] = '97'
+        self.opener.open.side_effect = error
+        result = self.check(task='chat', expectedModel=first)
+        self.assertEqual(result['tests']['chat']['status'], 'quota')
+        for data in result['models'].values():
+            self.assertEqual((data['model'], data['previous'], data['retryAfter']), (backup, first, 97))
+        self.opener.open.assert_called_once()
+        clock.return_value = 198
+        self.assertEqual(self.rows()[0]['models']['chat']['model'], first)
+
+    def test_generation_timeout_uses_one_backup_within_budget(self):
+        first, backup = 'gemini-helium', 'gemini-4-hydrogen'
+        proxy._cache_models('gemini', 'fake-a', [gemini(first), gemini(backup)])
+        self.opener.open.side_effect = [response({'candidates': [{'content': {'parts': [{'text': 'OK'}]}}]})]
+        self.assertEqual(self.check(task='chat')['checkStatus'], 'responded')
+        self.send.side_effect = [urllib.error.URLError(TimeoutError()),
+            response({'candidates': [{'content': {'parts': [{'text': 'OK'}]}}]})]
+        budget = proxy._ChatGenerationBudget(None, False)
+        self.assertEqual(proxy._gemini_generate_json(b'{}', ['fake-a'], budget=budget)[1], backup)
+        self.assertEqual(budget.attempts, 2)
+        self.assertTrue(self.rows()[0]['tests']['chat']['invalidated'])
+        self.assertEqual(self.rows()[0]['models']['chat']['model'], backup)
+        self.assertEqual(self.rows()[0]['models']['translation']['model'], first)
+
+    def test_groq_timeout_and_empty_probe_match_live_selection(self):
+        first, backup = DEFAULTS['groq'][:2]
+        proxy._cache_models('groq', 'fake-g', [{'id': first}, {'id': backup}])
+        self.opener.open.return_value = response({'choices': [{'message': {'content': ''}}]})
+        self.assertEqual(proxy._probe_credential('groq', 'fake-g', task='chat'), 'response')
+        self.assertEqual(proxy._model_diagnostics('groq', 'fake-g')['chat']['model'], backup)
+        self.send.side_effect = [failure(504), response({'choices': [{'message': {'content': 'OK'}}]})]
+        result = proxy._openai_generate_json('groq', ['fake-g'], 'https://mock.invalid/chat', DEFAULTS['groq'],
+            'test', 0, translation=True, budget=proxy._TranslationGenerationBudget())
+        self.assertEqual(result[2], backup)
+        self.assertEqual(proxy._model_diagnostics('groq', 'fake-g')['translation']['model'], backup)
+
+    def test_rejected_key_does_not_retry_other_models(self):
+        proxy._cache_models('gemini', 'fake-a', [gemini('gemini-4-neon'), gemini('gemini-3.8-flash')])
+        self.send.side_effect = failure(401, 'invalid_key')
+        with self.assertRaises(RuntimeError):
+            proxy._gemini_generate_json(b'{}', ['fake-a'], budget=proxy._ChatGenerationBudget(None, False))
+        self.send.assert_called_once()
+        self.assertEqual(self.rows()[0]['status'], 'rejected')
+
     def test_legacy_gemini_retries_catalogue_choice(self):
-        self.send.side_effect = [response({'models': [gemini('gemini-4-neon'), gemini('gemini-3.8-flash')]}),
+        self.send.side_effect = [response({'models': [gemini('gemini-helium'), gemini('gemini-3.8-flash')]}),
             failure(), response({'candidates': [{'content': {'parts': [{'text': 'OK'}]}}]})]
         self.handler.path = '/v1beta/models/auto:generateContent?key=fake-a'
         self.handler._read_body = lambda: b'{}'
         self.assertEqual(self.handler._proxy_gemini()[0], 200)
         urls = [call.args[0].full_url for call in self.send.call_args_list]
-        self.assertIn('/gemini-4-neon:', urls[1])
+        self.assertIn('/gemini-helium:', urls[1])
         self.assertIn('/gemini-3.8-flash:', urls[2])
 
     def test_catalogue_success_does_not_hide_a_failed_model(self):

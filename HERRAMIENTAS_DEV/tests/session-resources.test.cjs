@@ -273,3 +273,83 @@ test('a PDF that finishes loading after its source changed is destroyed', async 
   assert.equal(destroyed, 1);
   assert.equal(source.doc, undefined);
 });
+
+test('empty startup can recover the previous manifest only on request', async () => {
+  const { app, first, windowObject } = fixture();
+  windowObject.__aliothWindowId = 'source';
+  app.showToast = () => {};
+  app.switchTab = id => { app.activeDocId = id; };
+  await app.saveSession();
+  windowObject.__aliothWindowId = 'new';
+  app.docs = [{ id: 'blank', pages: [], sources: {} }];
+  app.activeDocId = 'blank';
+  await app.saveSession();
+  assert.equal(app.docs[0].pages.length, 0);
+  await app.recoverLastSession();
+  assert.equal(app.docs.length, 2);
+  assert.equal(app.activeDocId, first.id);
+  assert.equal(app.getDoc().sources['source-a'].buffer.byteLength, 4);
+});
+
+test('a stopped encryption migration rolls back all tables and keeps the previous key', async () => {
+  const { app, tables, context, windowObject } = fixture();
+  const storage = new Map();
+  context.localStorage = {
+    getItem: k => storage.get(k) ?? null, setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k)
+  };
+  context.Dexie = { waitFor: p => p };
+  const empty = { toCollection: () => ({ primaryKeys: async () => [] }) };
+  app.db.favorites = app.db.recents = empty;
+  for (const table of Object.values(tables)) {
+    table.toCollection = () => ({ primaryKeys: async () => [...table.rows.keys()] });
+  }
+  tables.appState.where = () => ({ startsWith: prefix => ({
+    primaryKeys: async () => [...tables.appState.rows.keys()].filter(k => k.startsWith(prefix))
+  }) });
+  let fail = true;
+  windowObject.CryptoHelper = {
+    generateSalt: () => 'salt', deriveKey: async () => 'fixture',
+    encrypt: async (_, v) => {
+      if (v instanceof ArrayBuffer && fail) throw Error('interrupted');
+      return 'wrapped:' + JSON.stringify(v);
+    },
+    decrypt: async (_, v) => {
+      if (fail) throw Error('interrupted');
+      return JSON.parse(v.slice(8));
+    }
+  };
+  await app.saveSession();
+  await assert.rejects(app.toggleDatabaseEncryption(true, 'words', 'password'), /interrupted/);
+  assert.equal(storage.size, 0);
+  assert.ok(!app.dbKey);
+  assert.ok([...tables.documents.rows.values()].every(d => !d._encrypted));
+  fail = false;
+  await app.toggleDatabaseEncryption(true, 'words', 'password');
+  assert.equal(storage.get('alioth_encryption_enabled'), 'true');
+  assert.ok(storage.has('alioth_encrypted_seed'));
+  assert.ok([...tables.documents.rows.values()].every(d => d._encrypted));
+  fail = true;
+  await assert.rejects(app.toggleDatabaseEncryption(false), /interrupted/);
+  assert.equal(app.dbKey, 'fixture');
+  assert.ok([...tables.documents.rows.values()].every(d => d._encrypted));
+  fail = false;
+  await app.toggleDatabaseEncryption(false);
+  assert.equal(storage.size, 0);
+  assert.ok([...tables.documents.rows.values()].every(d => !d._encrypted));
+});
+
+test('migration recovery uses only the committed marker', async () => {
+  const { app, context } = fixture();
+  for (const committed of [true, false]) {
+    const storage = new Map([['alioth_pending_migration', JSON.stringify({ id: 'current', before: { flag: 'old' }, after: { flag: 'new' } })]]);
+    context.localStorage = { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) };
+    context.Dexie = class {
+      async open() {}
+      table() { return { get: async () => ({ id: committed ? 'current' : 'previous' }) }; }
+      close() {}
+    };
+    await app._recoverEncryptionMigration();
+    assert.equal(storage.get('flag'), committed ? 'new' : 'old');
+    assert.equal(storage.has('alioth_pending_migration'), false);
+  }
+});

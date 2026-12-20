@@ -8,11 +8,14 @@
             };
             window.fetch = function (url, opts) {
                 var u = String(url);
-                var isAiRequest = u.startsWith('/api/ai/completions/') || /generativelanguage\.googleapis\.com|api\.groq\.com|api\.mistral\.ai|api-inference\.huggingface\.co|openrouter\.ai|integrate\.api\.nvidia\.com|api\.openai\.com|api\.elevenlabs\.io|\/groq\/|\/api\/ai\/chat(?:\?|$)|\/api\/tts|\/data-extract|convert-pdf-to-.*-ai/.test(u);
+                var isAiRequest = u.startsWith('/api/ai/completions/') || /\/api\/ai\/generate-json(?:\?|$)/.test(u) || /generativelanguage\.googleapis\.com|api\.groq\.com|api\.mistral\.ai|api-inference\.huggingface\.co|openrouter\.ai|integrate\.api\.nvidia\.com|api\.openai\.com|api\.elevenlabs\.io|\/groq\/|\/api\/ai\/chat(?:\?|$)|\/api\/tts|\/data-extract|convert-pdf-to-.*-ai/.test(u);
                 if ((isAiRequest || u === '/api/secure-credentials/check') && !window.aliothLegal?.isAiEnabled(window.localStorage)) {
                     return Promise.reject(new Error('AI notice has not been accepted; choose an AI data mode first.'));
                 }
                 // Gemini → proxy local (MANTIENE la API key del usuario para que el proxy la use)
+                if (u === '/api/ai/generate-json') {
+                    opts = { ...opts, headers: { ...opts?.headers, 'X-Alioth-AI-Consent': 'ai' } };
+                }
                 if (u.startsWith('https://generativelanguage.googleapis.com/v1beta/')) {
                     var path = u.replace('https://generativelanguage.googleapis.com', '');
                     return _orig(window.location.origin + path, opts);

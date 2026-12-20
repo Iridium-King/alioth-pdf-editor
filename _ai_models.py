@@ -11,7 +11,7 @@ BASE = {
     'huggingface': 'https://router.huggingface.co/v1',
 }
 DEFAULTS = {
-    'gemini': ('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-neon'),
+    'gemini': ('gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'),
     'groq': ('openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b'),
     'mistral': ('mistral-small-latest',),
     'openrouter': ('qwen/qwen3.8-27b:free', 'openai/gpt-oss-20b:free'),
@@ -19,9 +19,11 @@ DEFAULTS = {
     'huggingface': ('meta-llama/Llama-3.3-70B-Instruct:novita',),
 }
 VISION = {'gemini': DEFAULTS['gemini'], 'groq': ('qwen/qwen3.8-27b',)}
+GEMINI_PAID = ('gemini-4-neon', 'gemini-4-carbon')
 # https://aistudio.google.com/docs/deprecations
 SUPERSEDED = {'gemini-3.7-flash': 'gemini-3.8-flash', 'gemini-3.5-flash': 'gemini-3.6-flash',
-              'gemini-2.5-flash': 'gemini-3.5-flash-lite', 'gemini-2.5-pro': 'gemini-3.8-flash',
+              'gemini-2.5-flash': 'gemini-helium', 'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+              'gemini-2.5-pro': 'gemini-helium',
               'gemini-3-pro-preview': 'gemini-3.1-pro-preview', 'gemini-3.1-flash-lite-preview': 'gemini-3.1-flash-lite',
               'gemini-4-argon': 'gemini-4-carbon'}
 RETIREMENTS = {'gemini-3.1-flash-lite': '2027-05-07'}
@@ -45,9 +47,10 @@ def _date(value):
 def _rank(provider, model, item):
     defaults = DEFAULTS[provider]
     if provider == 'gemini':
+        if model in defaults:
+            return (0, defaults.index(model))
         version = re.match(r'gemini-(\d+)(?:\.(\d+))?', model)
-        tier = (0 if model.endswith(('-flash', '-neon')) else 1 if 'lite' in model
-                else 3 if 'pro' in model or 'carbon' in model else 2)
+        tier = 1 if model.endswith(('-flash', '-flash-lite')) else 2 if model.endswith('-neon') else 3
         return (tier, -int(version[1]), -int(version[2] or 0)) if version else (4,)
     pricing = item.get('pricing') or {}
     if provider == 'huggingface':
@@ -128,6 +131,8 @@ def select(provider, items):
             continue
         if pending:
             notices[model] = 'Retiro previsto desde ' + pending.isoformat()
+        if provider == 'gemini' and model in GEMINI_PAID:
+            notices[model] = ' · '.join(filter(None, (notices.get(model), 'Requiere el plan de pago de la API')))
         if provider == 'groq' and name in ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant'):
             notices[model] = 'Disponibilidad limitada según el plan'
         score = (model in notices, bool(re.search(r'preview|experimental|-(exp|beta)\b', name)),

@@ -22,8 +22,10 @@ test('Gemini and Groq use automatic selection in the editor', () => {
 
 test('API key persistence uses Windows DPAPI and never sends a key in status', () => {
   const proxy = read('_proxy.py');
-  assert.match(proxy, /CryptProtectData/);
-  assert.match(proxy, /CryptUnprotectData/);
+  const credentials = read('_credentials.py');
+  assert.match(proxy, /from _credentials import .*protect as _protect_secret.*reveal/);
+  assert.match(credentials, /win32crypt\.CryptProtectData\(/);
+  assert.match(credentials, /win32crypt\.CryptUnprotectData\(/);
   assert.match(proxy, /api\/secure-credentials\/status/);
   assert.doesNotMatch(proxy, /'key':\s+AZURE_KEYS/);
 });

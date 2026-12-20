@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="same-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+    <title>Gemini Nano local · Alioth PDF Editor</title>
+    <link rel="icon" href="/favicon.ico">
+    <link rel="stylesheet" href="/css/nano.css?v=3.2.67">
+    <script defer src="/js/nano-chrome.js?v=3.2.70"></script>
+</head>
+<body>
+    <main>
+        <header><img src="/favicon.ico" width="32" height="32" alt=""> Alioth PDF Editor</header>
+        <h1>Gemini Nano local</h1>
+        <p id="status" role="status">Conectando con el editor…</p>
+        <progress hidden id="progress" max="1" aria-label="Descarga del modelo"></progress>
+        <p id="note">Chrome procesará el texto en este equipo. La primera activación puede descargar varios GB. Actívalo solo si tu organización lo permite.</p>
+        <footer>
+            <button id="start" hidden disabled>Activar Gemini Nano</button>
+            <button id="stop" disabled>Desconectar</button>
+        </footer>
+    </main>
+</body>
+</html>

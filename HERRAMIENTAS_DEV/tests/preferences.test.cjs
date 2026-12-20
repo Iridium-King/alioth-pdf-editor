@@ -6,15 +6,21 @@ const vm = require('node:vm');
 const { loadAppModules } = require('./helpers/document-harness.cjs');
 const root = path.resolve(__dirname, '../..');
 
-test('a verified API key can have unavailable models and generation requires a separate click', () => {
-  const { app, documentObject } = loadAppModules(['js/app.core.js']);
+function keyFixture(runtime) {
+  const { app, documentObject, windowObject } = loadAppModules(['js/app.core.js'], runtime);
   const element = () => ({ children: [], append(child) { this.children.push(child); },
     replaceChildren() { this.children = []; }, setAttribute() {} });
-  const slots = element(), toggle = element(), calls = [];
+  const slots = element(), toggle = element(), progress = {};
   const card = { dataset: {}, querySelectorAll: () => [],
     querySelector: name => name === '.pref-secure-key-slots' ? slots : toggle };
-  documentObject.getElementById = () => ({ closest: () => card });
+  documentObject.getElementById = id => id === 'pref-check-progress' ? progress : { closest: () => card };
   documentObject.createElement = element;
+  windowObject.aliothLegal = { isAiEnabled: () => true };
+  return { app, slots, progress, panel: () => slots.children[0].children.find(item => item.className === 'pref-models') };
+}
+
+test('a verified API key can have unavailable models and generation requires a separate click', () => {
+  const { app, slots } = keyFixture(), calls = [];
   app._checkApiKeys = targets => calls.push(...targets);
   const row = { slot: 'slot-a', status: 'verified', models: { chat: { model: '' }, vision: { model: '' } } };
   const render = () => app._renderSecureKeySlots('gemini', [row]);
@@ -30,8 +36,60 @@ test('a verified API key can have unavailable models and generation requires a s
   app.checkAllApiKeys();
   panel.children[1].children[1].onclick();
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
-    { provider: 'gemini', slot: 'slot-a' }, { provider: 'gemini', slot: 'slot-a', task: 'chat' }
+    { provider: 'gemini', slot: 'slot-a' }, { provider: 'gemini', slot: 'slot-a', task: 'chat', expectedModel: 'gemini-4-neon' }
   ]);
+});
+
+test('only current, successful responses count and the previous failure names its model', () => {
+  const { app, panel, slots } = keyFixture();
+  const model = 'gemini-3.8-flash', previous = 'gemini-4-neon', checkedAt = Date.now();
+  const row = { slot: 'a', status: 'quota', task: 'chat', checkStatus: 'quota',
+    models: { chat: { model, previous, temporary: true }, translation: { model }, vision: { model } },
+    tests: { chat: { model: previous, checkedAt, status: 'quota', elapsedMs: 250 },
+      translation: { model, checkedAt, status: 'timeout', elapsedMs: 18098 } } };
+  const render = () => app._renderSecureKeySlots('gemini', [row]);
+  assert.equal(render(), 1);
+  assert.match(panel().children[0].textContent, /0\/3 verificadas/);
+  assert.doesNotMatch(slots.children[0].children[0].textContent, /Acceso confirmado/);
+  const lines = panel().children[1].children[0].children.map(el => el.textContent);
+  assert.match(lines[0], /En pausa/);
+  assert.match(lines[1], /Prueba anterior · gemini-4-neon · Límite/);
+  assert.doesNotMatch(lines.join(' '), /Sustituye|agotaste|agotada|cuota diaria/);
+  assert.match(lines[1], /429/);
+  assert.match(lines[2], /actual sin verificar/);
+  row.tests.chat.limitKind = 'minute';
+  render();
+  assert.match(slots.children[0].children[0].textContent, /por minuto/);
+  row.tests.chat.status = row.tests.translation.status = 'responded';
+  render();
+  assert.match(panel().children[0].textContent, /1\/3 verificadas/);
+  row.tests.translation.invalidated = true;
+  render();
+  assert.match(panel().children[0].textContent, /0\/3 verificadas/);
+  row.tests.translation.invalidated = false;
+  row.tests.translation.checkedAt -= 901000;
+  render();
+  assert.match(panel().children[0].textContent, /0\/3 verificadas/);
+  row.models.chat.stale = true;
+  render();
+  assert.equal(panel().children[1].children.length, 1);
+  assert.equal(slots.children[0].children[1].textContent, 'Actualizar catálogo');
+});
+
+test('only the clicked response button shows progress and a changed model requires a new click', async () => {
+  const { app, panel, slots, progress } = keyFixture({ localStorage: {}, AbortSignal,
+    fetch: async () => ({ ok: false, json: async () => ({ error: 'MODEL_CHANGED' }) }) });
+  const row = { slot: 'a', status: 'verified', models: { chat: { model: 'one' }, vision: { model: 'two' } } };
+  app._secureKeyStatus = { slots: { gemini: [row] } };
+  app._refreshSecureKeyStatus = () => app._renderSecureKeySlots('gemini', [row]);
+  app._refreshSecureKeyStatus();
+  const checking = panel().children[2].children[1].onclick();
+  assert.equal(slots.children[0].children[1].textContent, 'Probar clave');
+  assert.equal(panel().children[1].children[1].textContent, 'Probar respuesta');
+  assert.equal(panel().children[2].children[1].textContent, 'Probando…');
+  await checking;
+  assert.match(progress.textContent, /Cambió la selección/);
+  assert.equal(panel().children[2].children[1].disabled, false);
 });
 
 function storageFixture(initial = {}) {

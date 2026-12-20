@@ -1,7 +1,17 @@
-const ALIOTH_VERSION = '3.2.62';
+const ALIOTH_VERSION = '3.2.72';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.72',
+        date: '2026-12-20',
+        items: [{ type: 'improve', text: 'Avisos de versiones, descarga autorizada y restauración de versiones compatibles desde Preferencias. Las claves permanecen en el equipo.' }]
+    },
+    {
+        version: '3.2.63',
+        date: '2026-12-19',
+        items: [{ type: 'fix', text: 'Preferencias distingue los modelos del catálogo de las respuestas verificadas e identifica los límites comunicados por Gemini. El editor prioriza Helium cuando es compatible.' }]
+    },
     {
         version: '3.2.62',
         date: '2026-12-19',

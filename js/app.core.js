@@ -13,15 +13,27 @@ const keyStatusLabels = {
     catalog: 'Catálogo accesible · clave sin confirmar', unexpected: 'El modelo respondió con un resultado inesperado.',
     unknown: 'Sin comprobar', ok: 'Último uso correcto', rejected: 'Clave rechazada. Revisa o sustituye la clave.',
     denied: 'Acceso denegado. Revisa los permisos.', billing: 'Revisa el saldo o la facturación.',
-    quota: 'Límite de uso alcanzado. Revisa la cuota.', timeout: 'Tiempo de espera agotado.',
+    quota: 'Límite de uso o del plan.', timeout: 'Tiempo de espera agotado.',
     network: 'Error de conexión.', service: 'Servicio no disponible.', resource: 'Modelo o recurso no disponible.',
     request: 'Solicitud rechazada.', response: 'Respuesta no válida.',
     unreadable: 'No se pudo leer la clave. Vuelve a guardarla.', endpoint: 'Revisa el endpoint asociado a esta clave.'
 };
 const keySuccess = new Set(['verified', 'responded', 'ok']);
-const checkingKeys = new Set();
+const checkingKeys = new Map();
 const expandedModels = new Set();
 const taskLabels = { chat: 'Chat', translation: 'Traducción', vision: 'Visión' };
+const geminiLimits = {
+    zero: 'Límite asignado de cero. Revisa el plan del proyecto.',
+    minute: 'Límite de solicitudes por minuto.',
+    tokens: 'Límite de tokens por minuto.',
+    day: 'Límite diario del proyecto.'
+};
+function keyResultLabel(provider, status, kind) {
+    if (provider === 'gemini' && status === 'quota') {
+        return (geminiLimits[kind] || 'Límite del modelo o del proyecto.') + ' (429)';
+    }
+    return keyStatusLabels[status];
+}
 
 // Diagnóstico temporal para zoom y edición real. El marcador permite confirmar
 // desde consola que la ventana cargó exactamente esta revisión de los scripts.
@@ -140,16 +152,21 @@ if (!window.aliothChannel && typeof BroadcastChannel !== 'undefined') {
 
             // 2. ACK de transferencia de pestaña: cerrar pestaña en ventana de origen
             if (data.type === 'tab_transfer_ack' && data.token) {
+                window.app?.completeDetach?.(data.token);
                 if (window.app && window.app._activeDraggedTabToken === data.token) {
                     // Usar _activeDraggedTabDocId (persistente) como primario,
                     // draggingTabId como fallback, y payload.docId como último recurso
                     const docId = window.app._activeDraggedTabDocId
                         || window.app.draggingTabId
                         || (window._aliothTransferStore[data.token] && window._aliothTransferStore[data.token].docId);
-                    if (docId) {
+                    const sent = window.app._draggedState;
+                    const doc = window.app.getDocumentById(docId);
+                    const state = window.app.ensureDocumentState(doc);
+                    if (state && sent && sent.revision === state.revision && sent.lifecycleEpoch === state.lifecycleEpoch &&
+                        !window.app._saveStateTimers?.has(docId) && !window.app._pendingDocumentEdits?.get(docId)?.size) {
                         window.app.closeTab(docId, null, true);
-                        window.app.showToast('📤 Pestaña movida a otra ventana');
                     }
+                    window.app._draggedState = null;
                     window.app._activeDraggedTabToken = null;
                     window.app._activeDraggedTabDocId = null;
                     window.app.draggingTabId = null;
@@ -264,18 +281,25 @@ Object.assign(app, {
                             }
                         }
                     }
-                    fetch('/transfer-payload?token=' + encodeURIComponent(token), {
+                    const baseline = payload.documentState?.baselineSnapshot;
+                    if (baseline) {
+                        const sources = baseline.payload.sources.map(s => ({
+                            ...s, buffer: s.buffer ? this._arrayBufferToBase64(s.buffer) : null
+                        }));
+                        httpPayload.documentState = { ...payload.documentState,
+                            baselineSnapshot: { ...baseline, payload: { ...baseline.payload, sources } } };
+                    }
+                    const response = await fetch('/transfer-payload?token=' + encodeURIComponent(token), {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(httpPayload)
-                    }).then(response => {
-                        if (!response.ok) throw new Error('TRANSFER_STORE_BUSY');
-                        this._cacheTransferPayload(token, payload, true);
-                    }).catch(err => {
-                        console.warn('[Proxy Transfer] No se pudo guardar payload en proxy:', err);
                     });
-                } catch (err) {
-                    console.warn('[Proxy Transfer] Error serializando payload:', err);
+                    if (!response.ok) throw new Error('TRANSFER_STORE_BUSY');
+                    this._cacheTransferPayload(token, payload, true);
+                    return true;
+                    } catch (err) {
+                        console.warn('[Proxy Transfer] No se pudo guardar payload en proxy:', err);
+                        return false;
                 }
             },
 
@@ -362,10 +386,10 @@ Object.assign(app, {
                         }
                         if (!targetDoc.sources[srcId] && buffer && (buffer instanceof ArrayBuffer || buffer.byteLength !== undefined)) {
                             try {
-                                const cleanBuffer = buffer.slice ? buffer.slice(0) : buffer;
-                                const loadingTask = pdfjsLib.getDocument({ data: cleanBuffer.slice(0) });
-                                const pdf = await loadingTask.promise;
-                                targetDoc.sources[srcId] = { buffer: cleanBuffer, doc: pdf };
+                                const source = { buffer: buffer.slice(0), metadata: payload.sourceMetadata?.[srcId] || {} };
+                                if (this.loadSourcePdf) await this.loadSourcePdf(source);
+                                else source.doc = await pdfjsLib.getDocument({ data: source.buffer.slice(0) }).promise;
+                                targetDoc.sources[srcId] = source;
                             } catch (err) {
                                 console.error('[ClonePages] Error cargando fuente PDF:', srcId, err);
                             }
@@ -374,6 +398,9 @@ Object.assign(app, {
                 }
 
                 // Clonar páginas limpiando caches
+                if (pages.some(p => !p._blank && p.sourceId !== 'generated-index' && !targetDoc.sources[p.sourceId]?.buffer)) {
+                    throw new Error('TRANSFER_SOURCE_UNAVAILABLE');
+                }
                 const clonedPages = pages.map(p => {
                     const cp = JSON.parse(JSON.stringify(p));
                     cp.id = 'page_' + Math.random().toString(36).slice(2) + '_' + Date.now();
@@ -1745,6 +1772,7 @@ _result
                 // ============================================================
                 // DEXIE DATABASE INITIALIZATION
                 // ============================================================
+                await this._recoverEncryptionMigration();
                 if (localStorage.getItem('alioth_encryption_enabled') === 'true') {
                     this.isLocked = true;
                     document.getElementById('alioth-unlock-overlay').style.display = 'flex';
@@ -1810,14 +1838,18 @@ _result
                             const opener = window.opener;
                             if (opener && opener._pendingDetach && opener._pendingDetach[_detachToken]) {
                                 data = opener._pendingDetach[_detachToken];
-                                delete opener._pendingDetach[_detachToken];
+
                             }
                         } catch(e) {}
                         if (!data) {
                             data = await this._fetchTransferPayload(_detachToken);
                         }
                         if (data) {
-                            await this.loadDetachedDocument(data);
+                            const received = await this.loadDetachedDocument(data);
+                            if (received && data.type === 'tab_transfer') {
+                                window.aliothChannel?.postMessage({ type: 'tab_transfer_ack', token: _detachToken });
+                                try { window.opener?.app?.completeDetach?.(_detachToken); } catch (_) {}
+                            }
                         }
                     } catch(e) {
                         console.warn('Detach load failed:', e);
@@ -2152,12 +2184,16 @@ _result
                         const record = {
                             id: doc.id, name: doc.name, originalPath: doc.originalPath || doc.filePath || null,
                             currentIndex: doc.currentIndex, scale: doc.scale, documentState: state,
+                            sourceMetadata: doc._sessionSourcesPending ? doc.sourceMetadata : Object.fromEntries(
+                                Object.entries(doc.sources || {}).filter(([, s]) => s.metadata?.protectionRequired).map(([id]) => [id, { protectionRequired: true }])),
                             metadata: doc.metadata || {}, lastModified: Date.now(), indexEntries: doc.indexEntries || [],
                             pages: doc.pages.map(page => ({
                                 id: page.id, sourceId: page.sourceId, pageIndex: page.pageIndex, rotation: page.rotation || 0,
-                                flipH: page.flipH || false, flipV: page.flipV || false, width: page.width, height: page.height,
+                                _blank: !!page._blank, flipH: page.flipH || false, flipV: page.flipV || false, width: page.width, height: page.height,
                                 objects: page.objects || [], nativeFormValues: page.nativeFormValues || {},
-                                deletedObjectIds: page.deletedObjectIds || []
+                                deletedObjectIds: page.deletedObjectIds || [], deletedNativeFields: page.deletedNativeFields || [],
+                            hiddenNativeAnnotIds: page.hiddenNativeAnnotIds || {},
+                                modifiedNativeComments: page.modifiedNativeComments || {}
                             }))
                         };
                         records.push(await this.encryptRecord(record, ['name', 'pages', 'indexEntries', 'documentState', 'metadata']));
@@ -2169,7 +2205,12 @@ _result
                     await this.db.transaction('rw', this.db.documents, this.db.sources, this.db.appState, async () => {
                         for (const record of current) await this.db.documents.put(record);
                         for (const source of sources) if (live.has(source.docId)) await this.db.sources.put(source);
-                        await this.db.appState.put({ key: 'session', docIds,
+                        const previous = await this.db.appState.get('session');
+                        if (previous && previous.owner !== window.__aliothWindowId && (previous.hasPages ?? !!previous.activeDocId)) {
+                            await this.db.appState.put({ ...previous, key: 'previousSession' });
+                        }
+                        await this.db.appState.put({ key: 'session', docIds, owner: window.__aliothWindowId,
+                            hasPages: docs.some(d => live.has(d.id) && d.pages.length),
                             activeDocId: docIds.includes(this.activeDocId) ? this.activeDocId : docIds[0] || null,
                             currentScale: this.currentScale, splitView: this.splitView });
                     });
@@ -2194,7 +2235,7 @@ _result
                     if (!this._sessionBuffers) this._sessionBuffers = new WeakMap();
                     const sources = {}, baseline = new Map();
                     for (const raw of records) {
-                        const source = await this.decryptRecord(raw, ['buffer']);
+                        const source = await this.decryptRecord(raw, ['buffer'], true);
                         let buffer = source.buffer;
                         if (source.encoding === 'binary-v1') {
                             if (ArrayBuffer.isView(buffer)) buffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
@@ -2204,10 +2245,11 @@ _result
                         }
                         if (!buffer?.byteLength) throw new Error('SESSION_SOURCE_UNAVAILABLE');
                         if (source.kind === 'baseline') baseline.set(source.sourceId, buffer);
-                        else sources[source.sourceId] = { buffer };
+                        else sources[source.sourceId] = { buffer, metadata: doc.sourceMetadata?.[source.sourceId] || {} };
                         this._sessionBuffers.set(buffer, new Set([source.id]));
                     }
-                    if (doc.pages.some(page => !sources[page.sourceId])) throw new Error('SESSION_SOURCE_UNAVAILABLE');
+                    if (doc.pages.some(page => page.sourceId === 'generated-index')) sources['generated-index'] = { buffer: null, doc: null };
+                    if (doc.pages.some(page => !page._blank && !sources[page.sourceId])) throw new Error('SESSION_SOURCE_UNAVAILABLE');
                     doc.sources = sources;
                     for (const source of doc.documentState?.baselineSnapshot?.payload?.sources || []) {
                         if (!source.buffer && baseline.has(source.sourceId)) source.buffer = baseline.get(source.sourceId);
@@ -2218,10 +2260,30 @@ _result
                 return doc._sessionHydration;
             },
 
-            restoreSession: async function () {
+            recoverLastSession: async function () {
+                if (!this.db || this.isLocked) return;
+                if (this.docs.some(d => d.pages?.length)) return this.showToast('Cierra los documentos abiertos antes de recuperar la sesión.');
+                await this._sessionWriteQueue;
+                const current = await this.db.appState.get('session');
+                const state = current && current.owner !== window.__aliothWindowId && (current.hasPages ?? !!current.activeDocId)
+                    ? current : await this.db.appState.get('previousSession');
+                if (!state) return this.showToast('No hay una sesión anterior disponible.');
+                const prior = { docs: this.docs, activeDocId: this.activeDocId, splitView: this.splitView, currentScale: this.currentScale };
+                if (this.docs.some(d => d.pages?.length)) return;
+                this.docs = [];
+                if (!await this.restoreSession(state) || !this.docs.some(d => d.pages?.length)) {
+                    Object.assign(this, prior);
+                    this.showToast('No se pudo recuperar la sesión anterior.');
+                    return;
+                }
+                this.closeAllModals?.();
+                this.showToast('Sesión recuperada');
+            },
+
+            restoreSession: async function (manifest = null) {
                 if (!this.db) return false;
                 try {
-                    const state = await this.db.appState.get('session');
+                    const state = manifest || await this.db.appState.get('session');
                     let ids = state?.docIds;
                     if (!Array.isArray(ids)) {
                         const active = state?.activeDocId && await this.db.documents.get(state.activeDocId);
@@ -2234,8 +2296,9 @@ _result
                     for (const id of ids) {
                         const raw = await this.db.documents.get(id);
                         if (!raw || this.docs.some(doc => doc.id === id)) continue;
-                        const saved = await this.decryptRecord(raw, ['name', 'pages', 'indexEntries', 'documentState', 'metadata']);
-                        const doc = { ...saved, sources: {}, history: [], historyIndex: -1, _sessionSourcesPending: !!saved.pages?.length };
+                        const saved = await this.decryptRecord(raw, ['name', 'pages', 'indexEntries', 'documentState', 'metadata'], true);
+                        if (!Array.isArray(saved.pages)) throw new Error('SESSION_DATA_UNAVAILABLE');
+                        const doc = { ...saved, sources: {}, history: [JSON.stringify(saved.pages)], historyIndex: 0, _sessionSourcesPending: !!saved.pages.length };
                         for (const page of doc.pages || []) for (const object of page.objects || []) {
                             if (object.opacity > 1) object.opacity /= 100;
                         }
@@ -2249,6 +2312,7 @@ _result
                     }
                     this.currentScale = state?.currentScale || this.getDoc()?.scale || 1;
                     await this.hydrateSessionDocument(this.getDoc());
+                    this.ensureDocumentState?.(this.getDoc());
                     this.switchTab(this.activeDocId);
                     return true;
                 } catch (error) {
@@ -2811,7 +2875,7 @@ _result
                 return encryptedRecord;
             },
 
-            decryptRecord: async function(record, fields) {
+            decryptRecord: async function(record, fields, strict = false) {
                 if (!record || !fields || !this.dbKey) return record;
                 if (!record._encrypted) return record;
                 const decryptedRecord = { ...record };
@@ -2823,6 +2887,7 @@ _result
                             const outputType = (field === 'data' || field === 'buffer') ? 'binary' : (isString ? 'string' : 'json');
                             decryptedRecord[field] = await window.CryptoHelper.decrypt(this.dbKey, record[field], outputType);
                         } catch(e) {
+                            if (strict) throw e;
                             console.warn('Failed to decrypt field:', field, e);
                         }
                     }
@@ -3201,9 +3266,9 @@ _result
                     this.showToast('Activa la IA para comprobar las claves.');
                     return;
                 }
-                const queue = targets.filter(({ slot }) => {
+                const queue = targets.filter(({ slot, task }) => {
                     if (!slot || checkingKeys.has(slot)) return false;
-                    checkingKeys.add(slot);
+                    checkingKeys.set(slot, task || 'catalog');
                     return true;
                 });
                 if (!queue.length) return;
@@ -3211,9 +3276,9 @@ _result
                 const all = document.getElementById('pref-check-all');
                 all.disabled = true;
                 const total = queue.length;
-                let completed = 0, failed = 0;
+                let completed = 0, failed = 0, changed = false;
                 const update = () => {
-                    progress.textContent = targets[0]?.task ? 'Probando respuesta…' : `Comprobando claves · ${completed} de ${total}`;
+                    progress.textContent = targets[0]?.task ? `Probando ${taskLabels[targets[0].task]}…` : `Comprobando claves · ${completed} de ${total}`;
                 };
                 update();
                 for (const [provider, rows] of Object.entries(this._secureKeyStatus?.slots || {})) {
@@ -3227,7 +3292,9 @@ _result
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify(target), signal: AbortSignal.timeout(target.task ? 23000 : 15000)
                             });
-                            if (!response.ok || !(await response.json()).ok) failed++;
+                            const result = await response.json();
+                            if (result.error === 'MODEL_CHANGED') changed = true;
+                            else if (!response.ok || !result.ok) failed++;
                         } catch (_) {
                             failed++;
                         } finally {
@@ -3239,11 +3306,13 @@ _result
                 };
                 await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
                 await this._refreshSecureKeyStatus();
-                progress.textContent = failed ? `Sin resultado en ${failed} de ${total}. Vuelve a probar.` :
+                progress.textContent = changed ? 'Cambió la selección. Revisa el modelo y vuelve a probar.' :
+                    failed ? `Sin resultado en ${failed} de ${total}. Vuelve a probar.` :
                     (total === 1 ? 'Comprobación terminada.' : `${total} claves comprobadas.`);
             },
 
             _refreshSecureKeyStatus: async function () {
+                clearTimeout(this._modelRefreshTimer);
                 const request = this._keyStatusRequest = (this._keyStatusRequest || 0) + 1;
                 const all = document.getElementById('pref-check-all');
                 const showNotice = (text, message) => {
@@ -3254,12 +3323,19 @@ _result
                     document.getElementById('pref-key-notice').textContent = message;
                 };
                 try {
-                    const response = await fetch('/api/secure-credentials/status');
+                    const response = await fetch('/api/secure-credentials/status', { signal: AbortSignal.timeout(5000) });
                     const data = response.ok && await response.json();
                     if (request !== this._keyStatusRequest) return;
                     if (!data?.providers || !data.slots) throw new Error();
                     this._secureKeyStatus = data;
                     window.AliothSecureKeys = data.providers;
+                    const delays = Object.values(data.slots).flat().flatMap(row =>
+                        Object.values(row.models || {}).map(model => model.retryAfter).filter(seconds => seconds > 0));
+                    if (delays.length) this._modelRefreshTimer = setTimeout(() => {
+                        if (!checkingKeys.size && document.getElementById('preferences-modal')?.style.display === 'flex') {
+                            this._refreshSecureKeyStatus();
+                        }
+                    }, (Math.min(...delays) + 1) * 1000);
                     all.disabled = !!checkingKeys.size || !Object.values(data.slots).some(rows => rows.some(row => row.slot));
                     let count = 0;
                     const affected = [];
@@ -3291,29 +3367,35 @@ _result
                 }
                 let issues = 0;
                 slots.replaceChildren();
-                for (const { index, status, slot, checkedAt, elapsedMs, models, tests, task, access } of rows) {
+                for (const { index, status, slot, checkedAt, elapsedMs, models, tests, task, checkStatus } of rows) {
                     const functions = Object.entries(models || {});
+                    const hardError = ['rejected', 'denied', 'unreadable', 'endpoint'].includes(status);
+                    const stale = functions.some(([, data]) => data.stale);
+                    const current = (name, data) => !hardError && !stale && data.model &&
+                        tests?.[name]?.model === data.model && !tests[name].invalidated &&
+                        tests[name].checkedAt <= Date.now() && Date.now() - tests[name].checkedAt < 900000;
+                    const verified = functions.filter(([name, data]) => current(name, data) && tests[name].status === 'responded').length;
                     const missing = functions.filter(([, data]) => !data.model).length;
-                    const warnings = functions.some(([name, data]) => data.warning || data.previous ||
-                        (tests?.[name]?.model === data.model && tests[name].status !== 'responded'));
+                    const warnings = stale || functions.some(([name, data]) => data.warning ||
+                        (current(name, data) && tests[name].status !== 'responded'));
                     const issue = (!keySuccess.has(status) && status !== 'unknown' && status !== 'catalog') || missing > 0 || warnings;
                     const busy = checkingKeys.has(slot);
                     if (issue) issues++;
                     const row = document.createElement('span');
                     const label = index == null ? 'Clave principal' : `Clave ${index}`;
-                    const hardError = ['rejected', 'denied', 'unreadable', 'endpoint'].includes(status);
-                    row.className = issue ? 'key-warning' + (hardError ? ' key-error' : '') : keySuccess.has(status) ? 'key-ok' : '';
+                    const success = functions.length ? verified === functions.length : keySuccess.has(status);
+                    row.className = issue ? 'key-warning' + (hardError ? ' key-error' : '') : success ? 'key-ok' : '';
                     const info = document.createElement('div');
-                    info.textContent = `${label} · ${keyStatusLabels[status] || 'Estado no disponible'}`;
-                    if (access === 'verified' && functions.length && !hardError && status !== 'verified') {
-                        info.textContent = `${label} · Acceso confirmado · ${keyStatusLabels[status]}`;
-                    }
+                    const tested = task && checkStatus === status && tests?.[task]?.model && !tests[task].invalidated;
+                    const resultLabel = functions.length && status === 'verified' ? 'Catálogo consultado' :
+                        keyResultLabel(provider, status, tested && tests[task].limitKind);
+                    info.textContent = [label, tested && taskLabels[task], resultLabel || 'Estado no disponible'].filter(Boolean).join(' · ');
                     if (missing) info.textContent += missing === functions.length ? ' · Sin modelos disponibles' : ' · Funciones limitadas';
                     if (checkedAt) {
                         const meta = document.createElement('small');
                         const date = new Date(checkedAt).toLocaleString('es-MX');
-                        const result = task ? taskLabels[task] : functions.length ? 'Catálogo' : 'Comprobación';
-                        meta.textContent = `${result} · ${elapsedMs} ms · ${date}`;
+                        const result = task ? tests?.[task]?.model || taskLabels[task] : functions.length ? 'Catálogo' : 'Comprobación';
+                        meta.textContent = `Última prueba · ${result} · ${elapsedMs} ms · ${date}`;
                         info.append(meta);
                     }
                     row.append(info);
@@ -3322,7 +3404,7 @@ _result
                         test.type = 'button';
                         test.className = 'pref-check-key';
                         test.disabled = busy;
-                        test.textContent = busy ? 'Probando…' : 'Probar clave';
+                        test.textContent = checkingKeys.get(slot) === 'catalog' ? 'Probando…' : stale ? 'Actualizar catálogo' : 'Probar clave';
                         test.setAttribute('aria-label', `Probar ${label.toLowerCase()} de ${keyProviders[provider]}`);
                         test.onclick = () => this._checkApiKeys([{ provider, slot }]);
                         row.append(test);
@@ -3335,7 +3417,9 @@ _result
                             if (panel.isConnected) panel.open ? expandedModels.add(slot) : expandedModels.delete(slot);
                         };
                         const summary = document.createElement('summary');
-                        summary.textContent = `Modelos por función · ${functions.length - missing}/${functions.length} disponibles${warnings ? ' · Revisar' : ''}`;
+                        summary.textContent = `Modelos por función · ${verified}/${functions.length} verificadas`;
+                        if (missing) summary.textContent += ` · ${functions.length - missing}/${functions.length} con modelo`;
+                        if (stale) summary.textContent += ' · Catálogo vencido';
                         panel.append(summary);
                         for (const [name, data] of functions) {
                             const entry = document.createElement('div');
@@ -3347,24 +3431,26 @@ _result
                                 line.textContent = text;
                                 detail.append(line);
                             };
-                            if (data.previous) note((data.model ? 'Sustituye a ' : 'No disponible · ') + data.previous);
+                            if (data.previous) note((data.temporary ? 'En pausa · ' : 'Fuera de la selección · ') + data.previous);
                             if (data.warning) note(data.warning);
-                            if (data.backup) note('Alternativa · ' + data.backup);
+                            if (data.backup) note(['Alternativa', data.backup, data.backupWarning].filter(Boolean).join(' · '));
                             const test = tests?.[name];
-                            if (test) {
-                                const prior = test.model !== data.model ? ` (${test.model})` : '';
-                                note(`${keyStatusLabels[test.status]}${prior} · ${test.elapsedMs} ms · ${new Date(test.checkedAt).toLocaleTimeString('es-MX')}`);
-                                detail.className = test.status === 'responded' && !prior ? 'key-ok' : 'model-notice';
-                            } else if (data.model) note('Catálogo · sin prueba de respuesta');
+                            const valid = current(name, data);
+                            if (test?.model) {
+                                const prior = valid ? '' : `Prueba anterior · ${test.model} · `;
+                                note(`${prior}${keyResultLabel(provider, test.status, test.limitKind)} · ${test.elapsedMs} ms · ${new Date(test.checkedAt).toLocaleTimeString('es-MX')}`);
+                                if (valid) detail.className = test.status === 'responded' ? 'key-ok' : 'model-notice';
+                            }
+                            if (data.model && !valid && !hardError && !stale) note('Modelo actual sin verificar');
                             entry.append(detail);
-                            if (data.model && slot && !hardError) {
+                            if (data.model && slot && !hardError && !stale) {
                                 const run = document.createElement('button');
                                 run.type = 'button';
                                 run.className = 'pref-check-key';
                                 run.disabled = busy;
-                                run.textContent = 'Probar respuesta';
+                                run.textContent = checkingKeys.get(slot) === name ? 'Probando…' : 'Probar respuesta';
                                 run.setAttribute('aria-label', `Probar ${taskLabels[name]} con ${data.model}. Puede consumir cuota.`);
-                                run.onclick = () => this._checkApiKeys([{ provider, slot, task: name }]);
+                                run.onclick = () => this._checkApiKeys([{ provider, slot, task: name, expectedModel: data.model }]);
                                 entry.append(run);
                             }
                             panel.append(entry);
@@ -4092,14 +4178,7 @@ ${fieldsSummary}`;
                             }
                             
                             // Perform database migration using seed words!
-                            await this.toggleDatabaseEncryption(true, this.currentSeedWords);
-                            
-                            // Now encrypt the seed words using the password key
-                            const salt = localStorage.getItem('alioth_encryption_salt');
-                            const keyPassword = await window.CryptoHelper.deriveKey(password, salt);
-                            const encryptedSeed = await window.CryptoHelper.encrypt(keyPassword, this.currentSeedWords);
-                            
-                            localStorage.setItem('alioth_encrypted_seed', encryptedSeed);
+                            await this.toggleDatabaseEncryption(true, this.currentSeedWords, password);
                             
                             this.toggleLoader(false);
                             this.closeAllModals();
@@ -4144,115 +4223,73 @@ ${fieldsSummary}`;
                 }
             },
 
-            toggleDatabaseEncryption: async function (enable, passwordOrSeed) {
-                if (enable) {
-                    const salt = window.CryptoHelper.generateSalt();
-                    const key = await window.CryptoHelper.deriveKey(passwordOrSeed, salt);
-                    const token = await window.CryptoHelper.encrypt(key, 'alioth_verified_token');
-                    
-                    this.dbKey = key;
-                    
-                    // Documents
-                    for (const id of await this.db.documents.toCollection().primaryKeys()) {
-                        const doc = await this.db.documents.get(id);
-                        if (!doc._encrypted) {
-                            const enc = await this.encryptRecord(doc, ['name', 'pages', 'indexEntries', 'documentState', 'metadata']);
-                            await this.db.documents.put(enc);
-                        }
-                    }
-                    
-                    // Sources
-                    for (const id of await this.db.sources.toCollection().primaryKeys()) {
-                        const src = await this.db.sources.get(id);
-                        if (!src._encrypted) {
-                            const enc = await this.encryptRecord(src, ['buffer']);
-                            await this.db.sources.put(enc);
-                        }
-                    }
-                    
-                    // Favorites
-                    for (const id of await this.db.favorites.toCollection().primaryKeys()) {
-                        const fav = await this.db.favorites.get(id);
-                        if (!fav._encrypted) {
-                            const enc = await this.encryptRecord(fav, ['name', 'data']);
-                            await this.db.favorites.put(enc);
-                        }
-                    }
-                    
-                    // Recents
-                    for (const id of await this.db.recents.toCollection().primaryKeys()) {
-                        const rec = await this.db.recents.get(id);
-                        if (!rec._encrypted) {
-                            const enc = await this.encryptRecord(rec, ['name', 'data', 'path']);
-                            await this.db.recents.put(enc);
-                        }
-                    }
-                    
-                    await this._rewriteClosedTabEncryption(true);
-                    localStorage.setItem('alioth_encryption_salt', salt);
-                    localStorage.setItem('alioth_encryption_token', token);
-                    localStorage.setItem('alioth_encryption_enabled', 'true');
-                } else {
-                    if (!this.dbKey) return;
-                    
-                    // Documents
-                    for (const id of await this.db.documents.toCollection().primaryKeys()) {
-                        const doc = await this.db.documents.get(id);
-                        if (doc._encrypted) {
-                            const dec = await this.decryptRecord(doc, ['name', 'pages', 'indexEntries', 'documentState', 'metadata']);
-                            delete dec._encrypted;
-                            await this.db.documents.put(dec);
-                        }
-                    }
-                    
-                    // Sources
-                    for (const id of await this.db.sources.toCollection().primaryKeys()) {
-                        const src = await this.db.sources.get(id);
-                        if (src._encrypted) {
-                            const dec = await this.decryptRecord(src, ['buffer']);
-                            delete dec._encrypted;
-                            await this.db.sources.put(dec);
-                        }
-                    }
-                    
-                    // Favorites
-                    for (const id of await this.db.favorites.toCollection().primaryKeys()) {
-                        const fav = await this.db.favorites.get(id);
-                        if (fav._encrypted) {
-                            const dec = await this.decryptRecord(fav, ['name', 'data']);
-                            delete dec._encrypted;
-                            await this.db.favorites.put(dec);
-                        }
-                    }
-                    
-                    // Recents
-                    for (const id of await this.db.recents.toCollection().primaryKeys()) {
-                        const rec = await this.db.recents.get(id);
-                        if (rec._encrypted) {
-                            const dec = await this.decryptRecord(rec, ['name', 'data', 'path']);
-                            delete dec._encrypted;
-                            await this.db.recents.put(dec);
-                        }
-                    }
-                    
-                    await this._rewriteClosedTabEncryption(false);
-                    localStorage.removeItem('alioth_encryption_salt');
-                    localStorage.removeItem('alioth_encryption_token');
-                    localStorage.removeItem('alioth_encryption_enabled');
-                    this.dbKey = null;
+            _finishEncryptionMigration: function (settings) {
+                for (const [key, value] of Object.entries(settings)) {
+                    if (value === null) localStorage.removeItem(key);
+                    else localStorage.setItem(key, value);
                 }
+                localStorage.removeItem('alioth_pending_migration');
             },
 
-            _rewriteClosedTabEncryption: async function (enable) {
-                await Promise.all((this._closedTabsStack || []).map(item => item.persisting));
-                const keys = await this.db.appState.where('key').startsWith('closedTab:').primaryKeys();
-                for (const key of keys) {
-                    const record = await this.db.appState.get(key);
-                    if (!record || !!record._encrypted === enable) continue;
-                    const updated = enable ? await this.encryptRecord(record, ['buffer']) : await this.decryptRecord(record, ['buffer']);
-                    if (!enable) delete updated._encrypted;
-                    await this.db.appState.put(updated);
-                }
+            _recoverEncryptionMigration: async function () {
+                const pending = localStorage.getItem('alioth_pending_migration');
+                if (!pending) return;
+                const db = new Dexie('AliothPDFEditor');
+                try {
+                    await db.open();
+                    const marker = await db.table('appState').get('encryptionMigration');
+                    const { id, before, after } = JSON.parse(pending);
+                    this._finishEncryptionMigration(marker?.id === id ? after : before);
+                } finally { db.close(); }
+            },
+
+            toggleDatabaseEncryption: function (enable, passwordOrSeed, password) {
+                return this._queueSessionWrite(async () => {
+                    if (enable === !!this.dbKey) return;
+                    await Promise.all((this._closedTabsStack || []).map(item => item.persisting));
+                    const db = this.db;
+                    const salt = enable ? window.CryptoHelper.generateSalt() : null;
+                    const key = enable ? await window.CryptoHelper.deriveKey(passwordOrSeed, salt) : this.dbKey;
+                    const after = {
+                        alioth_encryption_salt: salt,
+                        alioth_encryption_token: enable ? await window.CryptoHelper.encrypt(key, 'alioth_verified_token') : null,
+                        alioth_encrypted_seed: enable && password ? await window.CryptoHelper.encrypt(
+                            await window.CryptoHelper.deriveKey(password, salt), passwordOrSeed) : null,
+                        alioth_encryption_enabled: enable ? 'true' : null
+                    };
+                    const before = Object.fromEntries(Object.keys(after).map(k => [k, localStorage.getItem(k)]));
+                    const id = Date.now() + '_' + Math.random().toString(36).slice(2);
+                    const tables = [
+                        [db.documents, ['name', 'pages', 'indexEntries', 'documentState', 'metadata']],
+                        [db.sources, ['buffer']], [db.favorites, ['name', 'data']],
+                        [db.recents, ['name', 'data', 'path']], [db.appState, ['buffer']]
+                    ];
+                    await db.transaction('rw', ...tables.map(([table]) => table), async () => {
+                        if (localStorage.getItem('alioth_pending_migration') ||
+                            localStorage.getItem('alioth_encryption_token') !== before.alioth_encryption_token) throw new Error('ENCRYPTION_BUSY');
+                        localStorage.setItem('alioth_pending_migration', JSON.stringify({ id, before, after }));
+                        for (const [table, fields] of tables) {
+                            const rows = table === db.appState ? table.where('key').startsWith('closedTab:') : table.toCollection();
+                            for (const rowId of await rows.primaryKeys()) {
+                                const record = await table.get(rowId);
+                                if (!record) continue;
+                                if (enable && record._encrypted) throw new Error('ENCRYPTION_KEY_MISMATCH');
+                                if (!enable && !record._encrypted) continue;
+                                const work = enable ? this.encryptRecord.call({ dbKey: key }, record, fields)
+                                    : this.decryptRecord(record, fields, true);
+                                const updated = await Dexie.waitFor(work);
+                                if (!enable) delete updated._encrypted;
+                                await table.put(updated);
+                            }
+                        }
+                        await db.appState.put({ key: 'encryptionMigration', id });
+                    }).catch(error => {
+                        if (JSON.parse(localStorage.getItem('alioth_pending_migration') || 'null')?.id === id) this._finishEncryptionMigration(before);
+                        throw error;
+                    });
+                    this.dbKey = enable ? key : null;
+                    this._finishEncryptionMigration(after);
+                });
             },
 
             confirmResetApplication: function () {

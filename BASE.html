@@ -95,8 +95,9 @@
     <link rel="preload" href="fonts/standard_fonts/ARIALN.TTF" as="font" type="font/ttf" crossorigin>
     <link rel="preload" href="fonts/standard_fonts/ARIALNB.TTF" as="font" type="font/ttf" crossorigin>
     <link rel="stylesheet" href="css/fonts.css?v=3.2.29">
-    <link rel="stylesheet" href="css/app.css?v=appearance-2">
+    <link rel="stylesheet" href="css/app.css?v=3.2.71">
     <link rel="stylesheet" href="css/components.css?v=3.2.61">
+    <link rel="stylesheet" href="css/updates.css?v=3.2.72">
     <link rel="stylesheet" href="css/app.chrome.css?v=appearance-2">
     <style>
         /* Zoom bajo paneles en h-layout — paneles tienen z-index:9999 */
@@ -2944,6 +2945,10 @@ Arrastra para seleccionar el área · Esc para cancelar">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
                         <span data-i18n="pref_tab_data_short">Datos & Caché</span>
                     </button>
+                    <button id="updates-tab" type="button" class="pref-tab-btn" onclick="app.switchPreferencesTab('pref-updates')">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+                        <span>Actualizaciones</span>
+                    </button>
                     <button class="pref-tab-btn" onclick="app.switchPreferencesTab('pref-help')">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
                         <span>Ayuda</span>
@@ -3427,6 +3432,39 @@ Arrastra para seleccionar el área · Esc para cancelar">
                     </div>
                 </div>
 
+                <div id="pref-updates" class="pref-pane">
+                    <div class="pref-pane-header">
+                        <h4>Actualizaciones</h4>
+                        <p id="update-version">Alioth PDF Editor</p>
+                    </div>
+                    <div class="update-card">
+                        <label><input id="update-auto" type="checkbox" disabled> Buscar versiones en GitHub cada 24 horas mientras uso el editor</label>
+                        <p>Las descargas y restauraciones requieren tu autorización. El cambio se aplica al cerrar todas las ventanas.</p>
+                        <div class="update-actions">
+                            <button type="button" data-update="check" class="update-primary" disabled>Buscar ahora</button>
+                            <span id="update-checked"></span>
+                        </div>
+                    </div>
+                    <div class="update-card" aria-live="polite">
+                        <strong id="update-status">Consultando el estado local…</strong>
+                        <progress id="update-progress" max="100" hidden></progress>
+                        <details id="update-details" hidden>
+                            <summary>Ver novedades</summary>
+                            <p id="update-notes" dir="auto"></p>
+                        </details>
+                        <div class="update-actions">
+                            <button type="button" data-update="download" class="update-primary" hidden>Actualizar</button>
+                            <button type="button" data-update="skip" hidden>Omitir versión</button>
+                            <button type="button" data-update="cancel" hidden>Cancelar</button>
+                        </div>
+                    </div>
+                    <div class="update-card">
+                        <strong>Versiones anteriores</strong>
+                        <p>Se conservan hasta tres versiones compatibles en este equipo. Restaurar una versión mantiene tus preferencias actuales.</p>
+                        <div id="update-history"></div>
+                    </div>
+                </div>
+
                 <!-- PESTAÑA: LEGAL / ABOUT -->
                 <div id="pref-legal" class="pref-pane">
                     <div class="pref-pane-header">
@@ -3468,6 +3506,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
                         </div>
                     </div>
 
+                    <button class="capsule-btn" onclick="app.recoverLastSession()">Recuperar sesión anterior</button>
                     <div class="pref-danger-zone">
                         <h5 style="display:flex; align-items:center; gap:6px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> Zona de Peligro</h5>
                         <p>La siguiente acción borrará de forma irreversible toda tu base de datos local de Dexie (documentos recientes, favoritos y firmas) y vaciará el almacenamiento del navegador.</p>
@@ -5238,18 +5277,6 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
     <!-- CONTINUOUS PREVIEW OVERLAY (outside modal-overlay so it displays independently) -->
-    <div id="continuous-preview-overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; 
-        background:rgba(0,0,0,0.81); z-index:17000; overflow:auto; padding:20px 0;">
-        <div style="position:fixed; top:10px; right:20px; z-index:17001; display:flex; gap:10px; align-items:center;">
-            <span style="color:white; font-size:13px;" id="continuous-preview-info">Página 1 de 1</span>
-            <button class="capsule-btn primary" onclick="app.closeContinuousPreview()"
-                style="padding:8px 20px; font-size:14px;">✕ Cerrar</button>
-        </div>
-        <div id="continuous-preview-container"
-            style="display:flex; flex-direction:column; align-items:center; gap:20px; padding-top:50px;">
-            <!-- Pages will be rendered here -->
-        </div>
-    </div>
 
     <div id="custom-alert-overlay" style="display:none;">
         <div class="alert-box">
@@ -5338,7 +5365,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
         <script>window.i18n.setLanguage(window.i18n.getCurrentLanguage());</script>
-    <script type="module" src="js/main.js?v=3.2.62"></script>
+    <script type="module" src="js/main.js?v=3.2.72"></script>
     <!-- MODAL PROPIEDADES CAMPO -->
     <div id="properties-modal"
         style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.54); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(4px);">
@@ -6176,11 +6203,7 @@ Arrastra para seleccionar el área · Esc para cancelar">
     </div>
 
     <!-- Object Context Menu -->
-    <div id="context-menu" class="context-menu">
-        <div id="ctx-dynamic-content">
-            <!-- Dynamic content populated by showObjectContextMenu -->
-        </div>
-    </div>
+
 
 
 
@@ -6436,7 +6459,35 @@ Arrastra para seleccionar el área · Esc para cancelar">
                     </div>
                 </div>
             </div>
+            <button type="button" id="ai-settings-btn" class="ai-control-btn" aria-controls="ai-chat-provider"
+                aria-expanded="false" aria-label="Ajustes del chat" title="Ajustes del chat">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                    <path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/>
+                    <circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/>
+                </svg>
+            </button>
+            <div id="ai-chat-provider" role="group" aria-label="Ajustes del chat" hidden>
+                <label for="ai-chat-engine">¿Quién responde?</label>
+                <select id="ai-chat-engine">
+                    <option value="auto">Automático · Nano y nube</option>
+                    <option value="nano">Solo local · Gemini Nano</option>
+                    <option value="cloud">Nube · Proveedor configurado</option>
+                </select>
+                <small id="ai-chat-mode-note"></small>
+                <div id="ai-nano-options" hidden>
+                    <div class="nano-row">
+                        <span id="ai-nano-state">Sin conexión</span>
+                        <button type="button" id="ai-nano-connect">
+                            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                                <path d="M12 3v9M6.4 6.5a9 9 0 1 0 11.2 0"/>
+                            </svg>
+                            <span id="ai-nano-label">Conectar Nano</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
         </div>
+        <div id="ai-nano-status" role="status" hidden></div>
 
         <!-- Quick Actions -->
         <div id="ai-quick-actions">

@@ -135,7 +135,7 @@ Object.assign(app, {
             });
             let uploadId;
             try {
-                const begin = await transport.begin({
+                const request = {
                     token: options.token,
                     operationId: options.operationId || ('save_' + snapshot.snapshotId),
                     length: bytes.byteLength,
@@ -143,7 +143,22 @@ Object.assign(app, {
                     expectedFingerprint: options.expectedFingerprint || null,
                     redactionVerification,
                     verificationPassword: redactionVerification && encryption?.ownerPassword || undefined
-                });
+                };
+                let begin;
+                try {
+                    begin = await transport.begin(request);
+                } catch (error) {
+                    const prior = this._nativeSaveTargets?.get(docId);
+                    const path = doc.filePath || doc.originalPath;
+                    if (error.message !== 'SAVE_TOKEN_UNAVAILABLE' || !path || !transport.bindOpened ||
+                        prior?.token !== request.token || !prior.fingerprint || prior.fingerprint !== request.expectedFingerprint) throw error;
+                    const rebound = await transport.bindOpened(path);
+                    if (rebound.fingerprint !== prior.fingerprint || (prior.identity && prior.identity !== rebound.identity)) {
+                        throw new Error('SAVE_TARGET_CHANGED');
+                    }
+                    request.token = rebound.token;
+                    begin = await transport.begin(request);
+                }
                 uploadId = begin.uploadId;
                 if (redactionVerification && !begin.redactionVerification) throw new Error('REDACTION_VERIFICATION_UNAVAILABLE');
                 const chunkSize = 4 * 1024 * 1024;
@@ -163,16 +178,19 @@ Object.assign(app, {
                 if (current && this.ensureDocumentState(current).lifecycleEpoch === lifecycleEpoch) {
                     const state = this.ensureDocumentState(current);
                     state.savedRevision = snapshot.revision;
+                    state.baselineSnapshot = snapshot;
+                    state.baselineSnapshotId = snapshot.snapshotId;
                     if (encryption) {
                         documentEncryption.set(current, encryption);
                         state.outputProtectionRequired = true;
                     }
                     this.rememberNativeSaveTarget(docId, {
-                        token: options.token,
+                        token: request.token,
                         fingerprint: committed.sha256 || sha256,
                         identity: committed.identity || options.targetIdentity || null
                     });
                     if (redactionVerification) state.redactionVerification = { ...redactionVerification, verifiedFingerprint: committed.sha256 || sha256 };
+                    this.updateDocumentDirtyIndicator?.(docId);
                     if (options.targetPath) {
                         current.name = fileNameFromPath(options.targetPath);
                         current.originalPath = current.filePath = options.targetPath;
@@ -246,12 +264,14 @@ Object.assign(app, {
                 throw error;
             }
 
-            const savedRevision = originalState.savedRevision;
-            const binding = originalState.binding;
-            await this.restoreDocumentSnapshot(docId, baselineSnapshot);
-            const restoredState = this.ensureDocumentState(doc);
-            restoredState.savedRevision = savedRevision;
-            restoredState.binding = binding;
+            await this.flushDocumentEdits(docId, { blur: false });
+            if (originalState.revision === editedSnapshot.revision && originalState.lifecycleEpoch === editedSnapshot.lifecycleEpoch) {
+                await this.restoreDocumentSnapshot(docId, baselineSnapshot);
+                doc.history = [];
+                doc.historyIndex = -1;
+                delete doc._historyBuffers;
+                this.saveState?.(docId, { initial: true });
+            }
 
             const copyId = 'doc_' + Date.now() + Math.random().toString(36).slice(2, 7);
             const copySnapshot = await this.cloneDocumentSnapshot(editedSnapshot);
@@ -269,6 +289,7 @@ Object.assign(app, {
             copyState.baselineSnapshot = await this.cloneDocumentSnapshot(copySnapshot);
             copyState.baselineSnapshotId = copySnapshot.snapshotId;
             copyState.savedRevision = editedSnapshot.revision;
+            this.saveState?.(copyId, { initial: true });
             if (encryption) {
                 documentEncryption.set(copy, encryption);
                 copyState.outputProtectionRequired = true;

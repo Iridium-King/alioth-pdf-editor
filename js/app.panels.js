@@ -409,7 +409,7 @@ Object.assign(app, {
                     return;
                 }
 
-                this.saveState();
+
                 this.toggleLoader(true);
                 document.getElementById('loader-msg').innerText = "Creando página con índice...";
 
@@ -520,21 +520,25 @@ Object.assign(app, {
                     // Agregar entradas del índice
                     // ✅ CORRECCIÓN: Validación defensiva adicional
                     const entries = this.indexEntries || [];
+                    const firstRow = yPosition;
+                    const capacity = Math.max(1, Math.floor((canvas.height - 100 - firstRow) / lineHeight) + 1);
+                    const count = Math.ceil(entries.length / capacity);
+                    const indexPages = Array.from({ length: count }, (_, n) => ({
+                        ...indexPage, id: indexPage.id + '-' + n, pageIndex: n,
+                        objects: indexPage.objects.map(o => ({ ...o, id: o.id + '-' + n }))
+                    }));
                     for (let i = 0; i < entries.length; i++) {
                         const entry = entries[i];
+                        const indexPage = indexPages[Math.floor(i / capacity)];
+                        if (i % capacity === 0) yPosition = firstRow;
 
-                        // Verificar si necesitamos nueva página
-                        if (yPosition > canvas.height - 100) {
-                            break; // Por ahora, limitamos a una página
-                        }
-
-                        const indent = (entry.level - 1) * 25;
+                        const indent = Math.max(0, (Number(entry.level) || 1) - 1) * 25;
                         const fontSize = entry.level === 1 ? 14 : (entry.level === 2 ? 12 : 11);
                         const fontWeight = entry.level === 1 ? 'bold' : 'normal';
                         const textColor = entry.level === 1 ? '#2c3e50' : '#34495e';
 
                         // Icono según nivel
-                        const icon = entry.level === 1 ? '■' : (entry.level === 2 ? '▸' : '•');
+                        const icon = entry.level === 1 ? '•' : (entry.level === 2 ? '›' : '·');
                         const iconColor = entry.level === 1 ? '#667eea' : '#95a5a6';
 
                         // Agregar icono
@@ -557,7 +561,7 @@ Object.assign(app, {
                         });
 
                         // Título con hipervínculo EDITABLE
-                        const titleWidth = canvas.width - leftMargin - rightMargin - indent - 100;
+                        const titleWidth = Math.max(1, rightMargin - leftMargin - indent - 100);
                         indexPage.objects.push({
                             id: `index-link-${i}-${Date.now()}`,
                             type: 'text',
@@ -574,7 +578,7 @@ Object.assign(app, {
                             alignment: 'left',
                             bgColor: '#ffffff',
                             bgAlpha: 0,
-                            linkTarget: entry.page - 1,
+                            linkTarget: Number(entry.page) + count - 1,
                             isIndexLink: true
                         });
 
@@ -620,7 +624,7 @@ Object.assign(app, {
                             y: yPosition,
                             width: 25,
                             height: 20,
-                            text: entry.page.toString(),
+                            text: String(Number(entry.page) + count),
                             font: 'Helvetica-Bold',
                             size: fontSize,
                             color: textColor,
@@ -635,8 +639,8 @@ Object.assign(app, {
                     }
 
                     // Nota al pie
-                    indexPage.objects.push({
-                        id: 'index-footer-' + Date.now(),
+                    for (const page of indexPages) page.objects.push({
+                        id: 'index-footer-' + page.id,
                         type: 'text',
                         x: leftMargin,
                         y: canvas.height - 50,
@@ -654,15 +658,20 @@ Object.assign(app, {
                     });
 
                     // Insertar la página de índice al inicio
-                    doc.pages.unshift(indexPage);
-
-                    // Actualizar índices de todas las entradas (+1 porque agregamos una página)
-                    // ✅ CORRECCIÓN: Validación defensiva
-                    if (this.indexEntries && Array.isArray(this.indexEntries)) {
-                        this.indexEntries.forEach(entry => {
-                            entry.page += 1;
-                        });
+                    const previousEntries = entries.map(e => ({ ...e }));
+                    for (const p of doc.pages) for (const obj of p.objects || []) {
+                        if (obj.isIndexLink) obj.linkTarget = Number(obj.linkTarget) + count;
+                        if (obj.linkType === 'internal') obj.internalPage = Number(obj.internalPage) + count;
+                        if (obj.actionLink?.type === 'internal') obj.actionLink.internalPage = Number(obj.actionLink.internalPage) + count;
                     }
+                    doc.pages.unshift(...indexPages);
+                    for (const entry of entries) entry.page = Number(entry.page) + count;
+                    doc.indexEntries = entries.slice();
+                    this.saveState(doc.id);
+                    doc._historyBuffers ||= {};
+                    doc._historyBuffers[doc.historyIndex] = {
+                        beforeIndex: previousEntries, afterIndex: entries.map(e => ({ ...e }))
+                    };
 
                     // Renderizar la sidebar para mostrar la nueva página
                     this.renderSidebar();

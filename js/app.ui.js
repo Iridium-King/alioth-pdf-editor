@@ -3411,7 +3411,35 @@ equalize_pages(js_data, js_params_json)
                 setupPanelDrop(secondaryPanel, secondaryMainView, 'secondary');
             },
 
-            detachTabToNewWindow: function(docId) {
+            _tabTransferPayload: function (doc, token, snapshot) {
+                const payload = snapshot.payload;
+                const state = this.ensureDocumentState(doc);
+                return {
+                    type: 'tab_transfer', token, docId: doc.id, ...payload.document, pages: payload.pages,
+                    sourcesBuffers: Object.fromEntries(payload.sources.filter(s => s.buffer).map(s => [s.sourceId, s.buffer])),
+                    sourceMetadata: Object.fromEntries(payload.sources.map(s => [s.sourceId, s.metadata])),
+                    documentState: { ...state, binding: null, operation: 'idle' }, sourceWindowId: window.__aliothWindowId
+                };
+            },
+
+            completeDetach: function (token) {
+                const sent = window._pendingDetach?.[token];
+                if (!sent) return;
+                delete window._pendingDetach[token];
+                if (window._aliothTransferStore) delete window._aliothTransferStore[token];
+                this._transferCache?.delete(token);
+                const doc = this.getDocumentById(sent.docId);
+                if (!doc) return;
+                const state = this.ensureDocumentState(doc);
+                if (state.revision !== sent.documentState.revision || state.lifecycleEpoch !== sent.documentState.lifecycleEpoch ||
+                    this._saveStateTimers?.has(doc.id) || this._pendingDocumentEdits?.get(doc.id)?.size) {
+                    this.showToast('El documento cambió. Se mantiene abierta la pestaña original.');
+                    return;
+                }
+                this.closeTab(doc.id, null, true);
+            },
+
+            detachTabToNewWindow: async function(docId) {
                 if (this._translationReviewDocId === docId && this._translationReviewPhase !== 'idle') {
                     this.showToast?.('Cancela la traducción antes de mover esta pestaña a otra ventana.');
                     return;
@@ -3421,34 +3449,36 @@ equalize_pages(js_data, js_params_json)
                     this.showToast('⚠️ El documento está vacío');
                     return;
                 }
-                const sourcesBuffers = {};
-                for (const [srcId, src] of Object.entries(doc.sources)) {
-                    if (src && src.buffer) sourcesBuffers[srcId] = (src.buffer instanceof ArrayBuffer) ? src.buffer.slice(0) : src.buffer;
-                }
+                if (this._documentOperationQueues?.has(docId)) return this.showToast('Espera a que termine el guardado.');
+                const snapshot = await this.captureDocumentSnapshot(docId);
                 const token = 'detach_' + Date.now() + '_' + Math.random().toString(36).slice(2);
-                const payload = {
-                    type: 'tab_transfer',
-                    token: token,
-                    name: doc.name,
-                    originalPath: doc.originalPath || doc.filePath || null,
-                    pages: JSON.parse(JSON.stringify(doc.pages)),
-                    sourcesBuffers: sourcesBuffers,
-                    sourceWindowId: window.__aliothWindowId,
-                    indexEntries: doc.indexEntries ? JSON.parse(JSON.stringify(doc.indexEntries)) : [],
-                    documentState: doc.documentState ? JSON.parse(JSON.stringify(doc.documentState)) : undefined
-                };
+                const payload = this._tabTransferPayload(doc, token, snapshot);
                 window._pendingDetach = window._pendingDetach || {};
                 window._pendingDetach[token] = payload;
-                this._saveTransferPayload(token, payload);
+                setTimeout(() => {
+                    if (!window._pendingDetach[token]) return;
+                    delete window._pendingDetach[token];
+                    if (window._aliothTransferStore) delete window._aliothTransferStore[token];
+                    this._transferCache?.delete(token);
+                    this.showToast('Sin confirmación de la otra ventana. Se conserva el original.');
+                }, 60000);
+                await this._saveTransferPayload(token, payload);
                 const base = location.href.split('?')[0];
                 window.open(base + '?detach=' + token, '_blank', 'popup,width=1280,height=900');
-                this.closeTab(docId, null, true);
-                this.showToast('📂 Documento abierto en nueva ventana');
             },
 
             loadDetachedDocument: async function(data, insertIndex = -1) {
                 if (!data) return null;
                 const docName = data.name || 'Documento Importado.pdf';
+                if (!data.pages?.length) {
+                    let buffer = Object.values(data.sourcesBuffers || {})[0];
+                    if (typeof buffer === 'string') buffer = this._base64ToArrayBuffer(buffer);
+                    if (!buffer?.byteLength) throw new Error('TRANSFER_EMPTY');
+                    const file = new File([buffer], docName, { type: data.mime || 'application/pdf' });
+                    file._forceSameWindow = true;
+                    if (data.originalPath) file._aliothSourcePath = data.originalPath;
+                    return (await this.openFile(file))?.id;
+                }
                 const newDocId = 'doc_' + Date.now() + Math.random().toString(36).substr(2, 5);
                 const newDoc = {
                     id: newDocId,
@@ -3456,15 +3486,31 @@ equalize_pages(js_data, js_params_json)
                     originalPath: data.originalPath || null,
                     pages: [],
                     sources: {},
-                    currentIndex: 0,
-                    scale: 1.0,
+                    currentIndex: data.currentIndex || 0,
+                    scale: data.scale || 1,
+                    metadata: data.metadata || {},
                     history: [],
                     historyIndex: -1,
                     indexEntries: data.indexEntries || [],
-                    documentState: data.documentState || undefined
+                    documentState: data.documentState ? structuredClone(data.documentState) : undefined
                 };
 
-                await this._clonePagesAndSources(data, newDoc, 0);
+                try {
+                    await this._clonePagesAndSources(data, newDoc, 0);
+                } catch (error) {
+                    Object.values(newDoc.sources).forEach(s => this.releasePdfSource?.(s));
+                    throw error;
+                }
+                if (newDoc.pages.some(p => p.sourceId === 'generated-index')) newDoc.sources['generated-index'] = { buffer: null, doc: null };
+                const state = this.ensureDocumentState(newDoc);
+                const baseline = state.baselineSnapshot;
+                if (baseline) {
+                    baseline.docId = newDocId;
+                    for (const s of baseline.payload.sources) {
+                        if (typeof s.buffer === 'string') s.buffer = this._base64ToArrayBuffer(s.buffer);
+                        if (s.sourceId !== 'generated-index' && !s.buffer?.byteLength) state.baselineSnapshot = null;
+                    }
+                }
 
                 // Si todas las pestañas existentes están vacías (sin páginas) o solo había una pestaña vacía por defecto,
                 // eliminarlas para que la ventana solo contenga la pestaña transferida
@@ -3485,8 +3531,8 @@ equalize_pages(js_data, js_params_json)
                 this.renderTabs();
                 this.switchTab(newDocId);
                 this.renderSidebar();
-                await this.loadPage(0);
-                this.saveState();
+                await this.loadPage(newDoc.currentIndex);
+                this.saveState(newDocId, { initial: true });
                 if (typeof this.updateWindowTitle === 'function') this.updateWindowTitle();
                 this.showToast('📂 ' + docName);
                 return newDocId;
@@ -3632,7 +3678,7 @@ equalize_pages(js_data, js_params_json)
                 addItem(
                     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
                     this.t('ctx_close_doc', 'Cerrar pestaña'),
-                    () => this.closeTab(docId, null, true),
+                    () => this.closeTab(docId),
                     true
                 );
 
@@ -3823,17 +3869,15 @@ equalize_pages(js_data, js_params_json)
                 const toClose = this.docs.filter(d => d.id !== docId).map(d => d.id);
                 if (!toClose.length) return;
                 this.switchTab(docId);
-                toClose.forEach(id => this.closeTab(id, null, true));
-                this.showToast('Otras pestañas cerradas');
+                toClose.forEach(id => this.closeTab(id));
             },
 
             closeTabsToTheRight: function (docId) {
                 const idx = this.docs.findIndex(d => d.id === docId);
                 if (idx === -1 || idx >= this.docs.length - 1) return;
                 const toClose = this.docs.slice(idx + 1).map(d => d.id);
-                toClose.forEach(id => this.closeTab(id, null, true));
+                toClose.forEach(id => this.closeTab(id));
                 this.switchTab(docId);
-                this.showToast('Pestañas a la derecha cerradas');
             },
             // ===================== END SPLIT VIEW FUNCTIONS =====================
 
@@ -3953,29 +3997,28 @@ equalize_pages(js_data, js_params_json)
                         .catch(() => this.showToast('No se pudo confirmar la edición. La pestaña permanece abierta.', 5000, 'warning'));
                     return;
                 }
-                this._nativeSaveTargets?.delete(id);
+                if (this._documentOperationQueues?.has(id)) {
+                    this.showToast('Espera a que termine el guardado antes de cerrar.');
+                    return;
+                }
+                if (!force && this.isDocumentDirty?.(id) && !window.confirm('¿Cerrar «' + closedDoc.name + '» sin guardar los cambios?')) return;
                 if (this._saveStateTimers?.has(id)) {
-                    const pending = this._saveStateTimers.get(id);
-                    clearTimeout(pending.timer ?? pending);
+                    clearTimeout(this._saveStateTimers.get(id).timer);
                     this._saveStateTimers.delete(id);
+                    this.saveState(id);
                 }
 
                 // Guardar en pila de pestañas cerradas para Ctrl+Shift+T (PdfCraft style)
                 this._closedTabsStack = this._closedTabsStack || [];
-                const src = closedDoc?.sources && closedDoc.pages?.[0] ? closedDoc.sources[closedDoc.pages[0].sourceId] : null;
-                if (src && src.buffer) {
-                    const closed = {
-                        name: closedDoc.name,
-                        buffer: src.buffer,
-                        filePath: closedDoc.originalPath || closedDoc.filePath || closedDoc.path || closedDoc._nativePath || null,
-                        currentIndex: closedDoc.currentIndex || 0
-                    };
+                if (closedDoc.pages?.length) {
+                    const closed = this.packClosedDocument(closedDoc);
                     this._closedTabsStack.push(closed);
                     if (this.persistClosedTab) closed.persisting = this.persistClosedTab(closed);
                     if (this._closedTabsStack.length > 15) this.releaseClosedTab?.(this._closedTabsStack.shift());
                 }
 
                 // Splice BEFORE switchTab so the new active doc is resolved correctly
+                this._nativeSaveTargets?.delete(id);
                 this.docs.splice(idx, 1);
                 this.removeDocumentFromSession(id);
 
@@ -4027,6 +4070,9 @@ equalize_pages(js_data, js_params_json)
                     return;
                 }
                 // Guardar si estábamos en continuo para restaurarlo al abrir el siguiente doc
+                if (!this.activeDocId) return;
+                if (this._documentOperationQueues?.has(this.activeDocId) || this._pendingDocumentEdits?.get(this.activeDocId)?.size) return this.closeTab(this.activeDocId);
+                if (this.isDocumentDirty?.(this.activeDocId) && !window.confirm('¿Cerrar el documento sin guardar los cambios?')) return;
                 this._precloseWasContinuous = (this.viewMode === 'continuous');
                 if (this.viewMode === 'continuous') {
                     this._rescueCanvasFromContinuous('primary');
@@ -4990,10 +5036,10 @@ equalize_pages(js_data, js_params_json)
                 if (!obj || !obj._isNative) return;
                 const doc = this.getDoc();
                 if (!doc) return;
-                if (!doc.modifiedNativeComments) doc.modifiedNativeComments = {};
-                const pIdx = doc.currentIndex;
-                if (!doc.modifiedNativeComments[pIdx]) doc.modifiedNativeComments[pIdx] = {};
-                doc.modifiedNativeComments[pIdx][obj._nativeRawId] = {
+                const page = doc.pages[doc.currentIndex];
+                if (!page || !obj._nativeRawId) return;
+                page.modifiedNativeComments ||= {};
+                page.modifiedNativeComments[obj._nativeRawId] = {
                     author: obj.author,
                     text: obj.text,
                     color: obj.color,
@@ -5499,10 +5545,9 @@ equalize_pages(js_data, js_params_json)
                     if (obj._isNative) {
                         const docRef = this.getDoc();
                         if (docRef) {
-                            if (!docRef.hiddenNativeAnnotIds) docRef.hiddenNativeAnnotIds = {};
-                            const pIdx = docRef.currentIndex;
-                            if (!docRef.hiddenNativeAnnotIds[pIdx]) docRef.hiddenNativeAnnotIds[pIdx] = {};
-                            docRef.hiddenNativeAnnotIds[pIdx][obj._nativeRawId] = true;
+                            const page = docRef.pages[docRef.currentIndex];
+                            page.hiddenNativeAnnotIds ||= {};
+                            page.hiddenNativeAnnotIds[obj._nativeRawId] = true;
                         }
                         this.closeCommentPopup();
                         this.hideTranslationTooltip?.(true);
@@ -5836,9 +5881,9 @@ equalize_pages(js_data, js_params_json)
                 const docW = refPage?.width || 612;
                 const docH = refPage?.height || 792;
                 this._showBlankPageModal(docW, docH, (w, h) => {
-                    this.saveState();
                     const insertAt = idx >= 0 ? idx + 1 : doc.pages.length;
                     doc.pages.splice(insertAt, 0, { objects: [], sourceId: null, pageIndex: null, width: w, height: h, _blank: true });
+                    this.saveState(doc.id);
                     this.renderSidebar();
                     this.showToast('Página en blanco insertada en posición ' + (insertAt + 1));
                 });
@@ -6669,6 +6714,24 @@ equalize_pages(js_data, js_params_json)
             // ============================================================
             _dexEditMode: false,
             _dexFields: [],
+            _dexSetResult: function (doc, json, combine = false) {
+                const fields = new Map();
+                const incoming = json.fields || [];
+                const previous = combine ? this._dexFields : [];
+                for (const field of [...previous, ...incoming]) {
+                    const key = String(field.key || '').trim().toLowerCase();
+                    const old = fields.get(key);
+                    if (!old || old.value == null || old.value === '' || old.value === '—') fields.set(key, field);
+                }
+                this._dexFields = [...fields.values()];
+                this._dexSourceDoc = doc.id;
+                this._dexRawParagraphs = [...(combine ? this._dexRawParagraphs || [] : []), ...(json.paragraphs || [])];
+                this._dexRawSources = json.raw_texts || null;
+                this._dexRenderedFields = null;
+                this._dexNormalizedMap = null;
+                this._dexNormalizedProfile = null;
+                this._dexCorrections = new Map();
+            },
             _dexProfiles: [],
             _dexEditingProfileId: null,
             _dexRawSources: null,
@@ -6908,8 +6971,8 @@ equalize_pages(js_data, js_params_json)
             },
 
             dexExtractBatch: async function () {
-                if (this._dexBatchBusy) { this.showToast('⏳ Ya hay una extracción en lote en curso.'); return; }
-                const files = this._dexBatchFiles || [];
+                if (this._dexBusy || this._dexBatchBusy) { this.showToast('⏳ Ya hay una extracción en lote en curso.'); return; }
+                const files = [...(this._dexBatchFiles || [])];
                 if (!files.length) { this.showToast('⚠️ Agrega al menos un archivo PDF al lote.'); return; }
 
                 const azureKey      = localStorage.getItem('azure_api_key') || '';
@@ -6917,7 +6980,7 @@ equalize_pages(js_data, js_params_json)
                 const geminiKey     = localStorage.getItem('gemini_api_key') || localStorage.getItem('GEMINI_API_KEY') || '';
                 const groqKey       = localStorage.getItem('groq_api_key') || localStorage.getItem('GROQ_API_KEY') || '';
                 const openrouterKey = localStorage.getItem('openrouter_api_key') || '';
-                const hasAI         = azureKey || geminiKey || groqKey || openrouterKey || Object.values(window.AliothSecureKeys || {}).some(Boolean);
+                const hasAI = azureKey || geminiKey || groqKey || openrouterKey || ['azure', 'gemini', 'groq', 'openrouter'].some(key => window.AliothSecureKeys?.[key]);
 
                 if (!hasAI) {
                     this.showToast('⚠️ Configura al menos una clave de IA (Gemini, Groq, OpenRouter o Azure) en Preferencias > API Keys.');
@@ -6950,6 +7013,8 @@ equalize_pages(js_data, js_params_json)
                         if (abortCtrl.signal.aborted) break;
                         const bf = files[i];
                         bf.status = 'extracting';
+                        bf.fields = [];
+                        bf.error = '';
                         this._dexRenderBatchFiles();
 
                         if (statusEl) {
@@ -6993,14 +7058,14 @@ equalize_pages(js_data, js_params_json)
                         let extractedFields = json.fields || [];
 
                         if (activeProfile && activeProfile.fields && activeProfile.fields.length) {
-                            this._dexFields = extractedFields;
-                            this._dexNormalizedMap = null;
-                            const normalized = await this._dexBuildProfileFields(activeProfile);
+                            const normalized = await this._dexBuildProfileFields(activeProfile, extractedFields, json.raw_texts || {}, abortCtrl.signal);
                             if (normalized) {
-                                extractedFields = Object.entries(normalized).map(([k, v]) => ({ key: k, value: v }));
+                                const columns = new Map(activeProfile.fields.map(f => [f.column.trim().toLowerCase(), f.column]));
+                                extractedFields = Object.entries(normalized).map(([k, v]) => ({ key: columns.get(k) || k, value: v }));
                             }
                         }
 
+                        if (abortCtrl.signal.aborted) break;
                         bf.status = 'completed';
                         bf.fields = extractedFields;
 
@@ -7031,17 +7096,24 @@ equalize_pages(js_data, js_params_json)
                         this._dexRenderBatchResults();
 
                         const autoPaste = document.getElementById('dex-auto-paste');
-                        if (autoPaste && autoPaste.checked && activeProfile && activeProfile.excelFileName) {
-                            await this.dexExportBatchAppend();
+                        if (!abortCtrl.signal.aborted && autoPaste?.checked && activeProfile?.excelFileName) {
+                            await this.dexExportBatchAppend(activeProfile, abortCtrl.signal);
                         }
                     }
 
                 } catch (e) {
+                    const cancelled = abortCtrl.signal.aborted || e.name === 'AbortError';
+                    for (const bf of files) if (bf.status === 'extracting') {
+                        bf.status = cancelled ? 'pending' : 'error';
+                        bf.error = cancelled ? '' : e.message;
+                    }
+                    this._dexRenderBatchFiles();
+                    if (this._dexBatchResults.length) this._dexRenderBatchResults();
                     if (statusEl) {
                         statusEl.style.background = 'rgba(239,68,68,0.1)';
                         statusEl.style.border = '1px solid rgba(239,68,68,0.2)';
                         statusEl.style.color = '#f87171';
-                        statusEl.textContent = '❌ Error en lote: ' + e.message;
+                        statusEl.textContent = cancelled ? 'Extracción cancelada. No se inició el pegado automático.' : 'Error en lote: ' + e.message;
                     }
                 } finally {
                     document.removeEventListener('keydown', escHandler);
@@ -7113,12 +7185,12 @@ equalize_pages(js_data, js_params_json)
                 }
             },
 
-            dexExportBatchAppend: async function () {
+            dexExportBatchAppend: async function (batchProfile, signal) {
                 const results = this._dexBatchResults || [];
                 if (!results.length) { this.showToast('⚠️ No hay resultados en el lote para agregar.'); return; }
 
                 const profileId = document.getElementById('dex-profile-select')?.value;
-                const profile   = this._dexProfiles?.find(p => p.id === profileId);
+                const profile = batchProfile || this._dexProfiles?.find(p => p.id === profileId);
                 if (!profile || !profile.excelFileName) {
                     this.showToast('⚠️ Selecciona un perfil que tenga un archivo Excel vinculado.');
                     return;
@@ -7128,10 +7200,11 @@ equalize_pages(js_data, js_params_json)
                 const PROXY_BASE = (window.location.protocol === 'http:' || window.location.protocol === 'https:') ? window.location.origin : 'http://127.0.0.1:8765';
 
                 if (stored && stored.path) {
+                    let successCount = 0;
                     try {
-                        this.showToast(`⏳ Agregando ${results.length} fila(s) al Excel vinculado...`);
-                        let successCount = 0;
+                        this.showToast('Agregando ' + results.length + ' filas al Excel vinculado...');
                         for (const rowObj of results) {
+                            if (signal?.aborted) break;
                             const writeRes = await fetch(`${PROXY_BASE}/excel/write-openpyxl`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
@@ -7143,11 +7216,13 @@ equalize_pages(js_data, js_params_json)
                                 })
                             });
                             const wJson = await writeRes.json();
-                            if (wJson.ok) successCount++;
+                            if (writeRes.ok === false || !wJson.ok) throw new Error(wJson.error || 'Escritura no confirmada.');
+                            successCount++;
                         }
-                        this.showToast(`✅ Se agregaron ${successCount} fila(s) a: ${stored.name}`);
+                        const complete = successCount === results.length && !signal?.aborted;
+                        this.showToast((complete ? '✅ ' : '⚠️ ') + (signal?.aborted ? 'Cancelado. ' : '') + successCount + ' de ' + results.length + ' filas guardadas en ' + stored.name);
                     } catch(e) {
-                        this.showToast('❌ Error al agregar filas al Excel: ' + e.message);
+                        this.showToast(successCount + ' de ' + results.length + ' filas confirmadas. Revisa el libro antes de reintentar. ' + e.message);
                     }
                 } else {
                     this.showToast('⚠️ El perfil activo no tiene una ruta de disco válida para el Excel vinculado.');
@@ -7334,14 +7409,14 @@ equalize_pages(js_data, js_params_json)
             },
 
             dexExtract: async function () {
-                if (this._dexBusy) { this.showToast('⏳ Ya hay una extracción en curso (ESC para cancelar).'); return; }
+                if (this._dexBusy || this._dexBatchBusy) { this.showToast('⏳ Ya hay una extracción en curso (ESC para cancelar).'); return; }
                 if (!app.getDoc()) { this.showToast('⚠️ No hay PDF activo.'); return; }
                 const azureKey      = localStorage.getItem('azure_api_key') || '';
                 const azureEndpoint = localStorage.getItem('azure_endpoint') || '';
                 const geminiKey     = localStorage.getItem('gemini_api_key') || localStorage.getItem('GEMINI_API_KEY') || '';
                 const groqKey       = localStorage.getItem('groq_api_key') || localStorage.getItem('GROQ_API_KEY') || '';
                 const openrouterKey = localStorage.getItem('openrouter_api_key') || '';
-                const hasAI         = azureKey || geminiKey || groqKey || openrouterKey;
+                const hasAI = azureKey || geminiKey || groqKey || openrouterKey || ['azure', 'gemini', 'groq', 'openrouter'].some(key => window.AliothSecureKeys?.[key]);
 
                 if (!hasAI) {
                     this.showToast('⚠️ Configura al menos una clave de IA (Gemini, Groq, OpenRouter o Azure) en Preferencias > API Keys.');
@@ -7363,6 +7438,7 @@ equalize_pages(js_data, js_params_json)
                     statusEl.textContent = 'Analizando PDF con IA (Vision + OCR + Extracción)...';
                 }
                 try {
+                    const sourceDoc = app.getDoc();
                     const rawBytes = await app.savePDFInternal(false, null, false, true);
                     const pdfArr = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
                     let b64 = '';
@@ -7398,27 +7474,12 @@ equalize_pages(js_data, js_params_json)
                     const json = await r.json();
                     if (!r.ok) throw new Error(json.error || r.statusText);
 
+                    if (app.getDoc() !== sourceDoc || abortCtrl.signal.aborted) return;
                     const newFields = json.fields || [];
-                    // Acumular campos de múltiples PDFs (para capturar CHOL/TRIG de PDF de lab separado)
-                    if (!this._dexFields || !this._dexFields.length) {
-                        this._dexFields = newFields;
-                        this._dexNormalizedMap = null;
-                    } else {
-                        // Fusionar: agregar campos nuevos que no existan ya (por key)
-                        const existingKeys = new Set(this._dexFields.map(f => (f.key||'').toLowerCase().trim()));
-                        const merged = [...this._dexFields];
-                        let added = 0;
-                        for (const nf of newFields) {
-                            const nk = (nf.key||'').toLowerCase().trim();
-                            if (!existingKeys.has(nk)) { merged.push(nf); existingKeys.add(nk); added++; }
-                        }
-                        this._dexFields = merged;
-                        this._dexNormalizedMap = null;
-                        if (added > 0) this.showToast(`+${added} campos nuevos acumulados.`);
-                    }
-
-                    this._dexRawParagraphs = json.paragraphs || [];
-                    await this._dexRenderResults();
+                    const combine = this._dexFields.length > 0 && confirm('¿Combinar con la extracción anterior? Acepta solo si ambos PDF corresponden al mismo registro. Cancelar inicia una extracción independiente.');
+                    this._dexSetResult(sourceDoc, json, combine);
+                    await this._dexRenderResults(abortCtrl.signal);
+                    if (abortCtrl.signal.aborted || app.getDoc() !== sourceDoc) return;
                     this.showToast(`✅ ${newFields.length} campos extraídos con IA.`);
                     if (statusEl) {
                         statusEl.style.background = 'rgba(16,185,129,0.1)';
@@ -7455,7 +7516,7 @@ equalize_pages(js_data, js_params_json)
 
             // Extracción directa desde el ribbon (sin abrir el modal manualmente)
             dexExtractDirect: async function () {
-                if (this._dexBusy) { this.showToast('⏳ Ya hay una extracción en curso (ESC para cancelar).'); return; }
+                if (this._dexBusy || this._dexBatchBusy) { this.showToast('⏳ Ya hay una extracción en curso (ESC para cancelar).'); return; }
                 const defId = localStorage.getItem('dex_default_profile');
                 if (!defId) {
                     this.showToast('⚠️ No hay perfil predeterminado. Configúralo en Data Extraction AI → Perfiles.');
@@ -7473,7 +7534,7 @@ equalize_pages(js_data, js_params_json)
                 const geminiKey     = localStorage.getItem('gemini_api_key') || localStorage.getItem('GEMINI_API_KEY') || '';
                 const groqKey       = localStorage.getItem('groq_api_key') || localStorage.getItem('GROQ_API_KEY') || '';
                 const openrouterKey = localStorage.getItem('openrouter_api_key') || '';
-                const hasAI         = azureKey || geminiKey || groqKey || openrouterKey;
+                const hasAI = azureKey || geminiKey || groqKey || openrouterKey || ['azure', 'gemini', 'groq', 'openrouter'].some(key => window.AliothSecureKeys?.[key]);
 
                 if (!hasAI) {
                     this.showToast('⚠️ Configura al menos una clave de IA (Gemini, Groq, OpenRouter o Azure) en Preferencias > API Keys.');
@@ -7487,6 +7548,7 @@ equalize_pages(js_data, js_params_json)
                 document.addEventListener('keydown', escHandler2);
                 this.showToast('⏳ Extrayendo con perfil: ' + profile.name + '... (ESC cancela)');
                 try {
+                    const sourceDoc = app.getDoc();
                     const rawBytes = await app.savePDFInternal(false, null, false, true);
                     const pdfArr = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
                     let b64 = '';
@@ -7518,27 +7580,10 @@ equalize_pages(js_data, js_params_json)
                     const json = await r.json();
                     if (!r.ok) throw new Error(json.error || r.statusText);
 
-                    const newFields2 = json.fields || [];
-                    if (!this._dexFields || !this._dexFields.length) {
-                        this._dexFields = newFields2;
-                        this._dexNormalizedMap = null;
-                    } else {
-                        const existingKeys2 = new Set(this._dexFields.map(f => (f.key||'').toLowerCase().trim()));
-                        const merged2 = [...this._dexFields];
-                        for (const nf of newFields2) {
-                            const nk = (nf.key||'').toLowerCase().trim();
-                            if (!existingKeys2.has(nk)) { merged2.push(nf); existingKeys2.add(nk); }
-                            else {
-                                const idx = merged2.findIndex(f => (f.key||'').toLowerCase().trim() === nk);
-                                if (idx >= 0 && (!merged2[idx].value || merged2[idx].value === '—') && nf.value) merged2[idx] = nf;
-                            }
-                        }
-                        this._dexFields = merged2;
-                        this._dexNormalizedMap = null;
-                    }
-                    this._dexRawParagraphs = [...(this._dexRawParagraphs || []), ...(json.paragraphs || [])];
-                    this._dexRawSources = json.raw_texts || null;
-                    await this._dexDoExport(true, profile);
+                    if (app.getDoc() !== sourceDoc || abortCtrl2.signal.aborted) return;
+                    this._dexSetResult(sourceDoc, json);
+                    if (!this._dexFields.length) return this.showToast('No hay datos para exportar.');
+                    await this._dexDoExport(true, profile, abortCtrl2.signal);
                 } catch(e) {
                     this.showToast(e.name === 'AbortError' ? '⏹️ Extracción cancelada.' : '❌ Extracción directa: ' + e.message);
                 } finally {
@@ -7548,33 +7593,22 @@ equalize_pages(js_data, js_params_json)
                 }
             },
 
-            _dexBuildProfileFields: async function (profile) {
-                // Cache único de normalización, compartido por render y export
-                if (this._dexNormalizedMap) return this._dexNormalizedMap;
-                if (!profile || !profile.fields || !profile.fields.length) return null;
-                // Si ya hay una llamada en curso, esperar esa misma promesa (evita duplicar Gemini en paralelo)
-                if (this._dexNormalizePromise) return this._dexNormalizePromise;
-                this._dexNormalizePromise = (async () => {
-                    try {
-                        const geminiFields = await this._dexGeminiNormalize(this._dexFields, profile);
-                        if (geminiFields && geminiFields !== this._dexFields) {
-                            const normalizedMap = {};
-                            geminiFields.forEach(f => { normalizedMap[f.key.toLowerCase().trim()] = f.value; });
-                            this._dexNormalizedMap = normalizedMap;
-                            return normalizedMap;
-                        }
-                        return null;
-                    } catch (e) {
-                        console.warn('[DEX] Error al normalizar:', e);
-                        return null;
-                    } finally {
-                        this._dexNormalizePromise = null;
-                    }
-                })();
-                return this._dexNormalizePromise;
+            _dexBuildProfileFields: async function (profile, fields = this._dexFields, sources = this._dexRawSources, signal) {
+                if (!profile?.fields?.length) return null;
+                const cacheable = fields === this._dexFields;
+                if (cacheable && this._dexNormalizedProfile === profile && this._dexNormalizedMap) return this._dexNormalizedMap;
+                const result = await this._dexGeminiNormalize(fields, profile, sources, signal);
+                if (signal?.aborted || !result || result === fields) return null;
+                const normalized = Object.fromEntries(result.map(f => [f.key.toLowerCase().trim(), f.value]));
+                if (cacheable && this._dexFields === fields) {
+                    this._dexNormalizedProfile = profile;
+                    this._dexNormalizedMap = normalized;
+                }
+                return normalized;
             },
 
-            _dexRenderResults: async function () {
+            _dexRenderResults: async function (signal) {
+                const currentFields = this._dexFields;
                 const profileId = document.getElementById('dex-profile-select').value;
                 const profile   = this._dexProfiles.find(p => p.id === profileId);
                 let fields = this._dexFields;
@@ -7606,13 +7640,14 @@ equalize_pages(js_data, js_params_json)
                 let normalizedMap = null;
                 if (profile && profile.fields && profile.fields.length) {
                     isMapped = true;
-                    normalizedMap = await this._dexBuildProfileFields(profile);
+                    normalizedMap = await this._dexBuildProfileFields(profile, currentFields, this._dexRawSources, signal);
+                    if (signal?.aborted || currentFields !== this._dexFields || document.getElementById('dex-profile-select')?.value !== profileId) return;
 
                     // Mapear campos usando Gemini (primario) o alias-matching (fallback)
                     fields = profile.fields.map(pf => {
                         const colKey = pf.column.toLowerCase().trim();
                         let val = '';
-                        let _fromGemini = false;
+                        let _fromGemini = false, confidence = null;
 
                         // 1. Intentar obtener valor de Gemini
                         if (normalizedMap && normalizedMap[colKey] !== undefined) {
@@ -7633,12 +7668,15 @@ equalize_pages(js_data, js_params_json)
                                 }
                             }
                             val = bestField ? bestField.value : '';
+                            confidence = bestField?.confidence ?? null;
                         }
 
+                        const corrected = this._dexCorrections?.get(profile.id);
+                        if (corrected?.has(colKey)) val = corrected.get(colKey);
                         return {
                             key: pf.column,
                             value: val,
-                            confidence: _fromGemini ? 0.95 : 0,
+                            confidence: !_fromGemini && !corrected?.has(colKey) ? confidence : null,
                             _fromGemini: _fromGemini
                         };
                     });
@@ -7679,7 +7717,7 @@ equalize_pages(js_data, js_params_json)
                         fields.push({
                             key: info.label,
                             value: val,
-                            confidence: 0.95,
+                            confidence: null,
                             _fromGemini: true
                         });
                     } else {
@@ -7756,7 +7794,7 @@ equalize_pages(js_data, js_params_json)
                                 ? `<input type="text" value="${this._esc(f.value)}" onchange="app._dexUpdateFieldValue(${isMapped}, ${i}, this.value)" style="width:100%;background:#1e2640;border:1px solid rgba(255,255,255,0.1);border-radius:4px;color:#e2e8f0;padding:3px 6px;font-size:12px;">`
                                 : this._esc(f.value) || '<span style="color:#475569;">—</span>'}
                         </td>
-                        <td style="padding:7px 12px; text-align:center; color:${confColor}; font-size:11px;">${f.confidence ? Math.round(f.confidence*100)+'%' : '—'}</td>
+                        <td style="padding:7px 12px; text-align:center; color:${confColor}; font-size:11px;">${Number.isFinite(f.confidence) ? Math.round(f.confidence*100)+'%' : '—'}</td>
                         <td style="padding:7px 12px; text-align:center;">${statusIcon}</td>
                         <td style="padding:7px 12px; text-align:center;">
                             <button title="Guardar corrección como ejemplo de entrenamiento" onclick="app._dexFlagForTraining(${i})" style="background:none;border:none;cursor:pointer;color:#facc15;font-size:14px;padding:0;line-height:1;">⚑</button>
@@ -8010,9 +8048,12 @@ equalize_pages(js_data, js_params_json)
             },
 
             _dexUpdateFieldValue: function (isMapped, index, val) {
+                if (this._dexRenderedFields?.[index]) this._dexRenderedFields[index].value = val;
+                if (!isMapped) this._dexNormalizedMap = null;
                 if (!isMapped) {
                     if (this._dexFields[index]) {
                         this._dexFields[index].value = val;
+                        this._dexFields[index].confidence = null;
                     }
                 } else {
                     const profileId = document.getElementById('dex-profile-select').value;
@@ -8052,13 +8093,13 @@ equalize_pages(js_data, js_params_json)
                                 }
                             }
                         }
+                        this._dexCorrections ||= new Map();
+                        if (!this._dexCorrections.has(profile.id)) this._dexCorrections.set(profile.id, new Map());
+                        this._dexCorrections.get(profile.id).set(pf.column.trim().toLowerCase(), val);
                         if (bestField) {
                             bestField.value = val;
-                            console.log(`[DEX] Actualizado campo coincidente [${bestField.key}] para columna [${pf.column}] con: "${val}"`);
-                        } else {
-                            this._dexFields.push({ key: pf.column, value: val, confidence: 1.0 });
-                            console.log(`[DEX] Creado nuevo campo para columna [${pf.column}] con: "${val}"`);
-                        }
+                            bestField.confidence = null;
+                        } else this._dexFields.push({ key: pf.column, value: val, confidence: null });
                     }
                 }
             },
@@ -8270,15 +8311,9 @@ equalize_pages(js_data, js_params_json)
                 return s;
             },
 
-            _dexGeminiNormalize: async function (fields, profile) {
-                // Llama a Gemini para normalizar/interpretar campos difíciles
-                const apiKey = localStorage.getItem('gemini_api_key') || localStorage.getItem('GEMINI_API_KEY');
-                if (!apiKey) {
-                    console.warn('[DEX] Gemini: sin API key en localStorage. Clave buscada: gemini_api_key / GEMINI_API_KEY');
-                    console.warn('[DEX] localStorage keys:', Object.keys(localStorage).filter(k => k.toLowerCase().includes('gem') || k.toLowerCase().includes('api')));
-                    return fields;
-                }
-                console.log('[DEX] Gemini: API key encontrada, iniciando llamada...');
+            _dexGeminiNormalize: async function (fields, profile, sources, signal) {
+                const apiKey = localStorage.getItem('gemini_api_key') || localStorage.getItem('GEMINI_API_KEY') || '';
+                if (!apiKey && !window.AliothSecureKeys?.gemini) return fields;
 
                 const targetCols = (profile && profile.fields)
                     ? profile.fields.map(f => f.column).filter(Boolean)
@@ -8293,13 +8328,11 @@ equalize_pages(js_data, js_params_json)
                 }
 
                 const rawData = {};
-                if (this._dexFields) {
-                    this._dexFields.forEach(of => { if (of.value && String(of.value).trim()) rawData[of.key] = of.value; });
-                }
+
                 fields.forEach(f => { if (f.value !== undefined && f.value !== '') rawData[f.key] = f.value; });
 
                 // Texto crudo completo (Azure/Gemini Vision/OCR) — evita depender solo de _dexFields ya consolidados
-                const rs = this._dexRawSources || {};
+                const rs = sources || {};
                 const rawTextBlock = ['gemini', 'ocr', 'azure']
                     .filter(k => rs[k] && String(rs[k]).trim())
                     .map(k => `--- ${k.toUpperCase()} ---\n${rs[k]}`)
@@ -8366,6 +8399,7 @@ ${rulesPrompt}
                     let lastResp = null;
 
                     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+                        if (signal?.aborted) return fields;
                         if (attempt > 0) {
                             const delay = RETRY_DELAYS[attempt - 1] || 12000;
                             console.log(`[DEX] Gemini retry ${attempt}/${MAX_RETRIES} en ${delay/1000}s...`);
@@ -8373,7 +8407,7 @@ ${rulesPrompt}
                         }
 
                         lastResp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/auto:generateContent?key=' + apiKey, {
-                            method: 'POST',
+                            method: 'POST', signal,
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
                         });
@@ -8392,7 +8426,7 @@ ${rulesPrompt}
                             console.warn('[DEX] Probando otro servicio de IA:', reason);
                             try {
                                 const mistralResp = await fetch('/api/ai/completions/mistral', {
-                                    method: 'POST',
+                                    method: 'POST', signal,
                                     headers: { 'Content-Type': 'application/json', ...(mistralKey ? { Authorization: 'Bearer ' + mistralKey } : {}) },
                                     body: JSON.stringify({ messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
                                 });
@@ -8419,7 +8453,7 @@ ${rulesPrompt}
                             const groqKey = localStorage.getItem('groq_api_key') || localStorage.getItem('GROQ_API_KEY') || localStorage.getItem('groq-api-key') || '';
                             const PROXY_BASE_G = (window.location.protocol === 'http:' || window.location.protocol === 'https:') ? window.location.origin : 'http://127.0.0.1:8765';
                             const groqResp = await fetch(PROXY_BASE_G + '/groq/openai/v1/chat/completions', {
-                                method: 'POST',
+                                method: 'POST', signal,
                                 headers: { 'Content-Type': 'application/json', ...(groqKey ? { 'Authorization': 'Bearer ' + groqKey } : {}) },
                                 body: JSON.stringify({ messages: [{ role: 'user', content: prompt }], max_tokens: 1024, temperature: 0 })
                             });
@@ -8438,7 +8472,7 @@ ${rulesPrompt}
                     }
                     const data = await lastResp.json();
                     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                    console.log('[DEX] Gemini raw response text:', text);
+
                     const start = text.indexOf('{'), end = text.lastIndexOf('}');
                     if (start < 0 || end < 0) return fields;
                     // Clean text: remove literal newlines inside string values that break JSON.parse
@@ -8491,7 +8525,10 @@ ${rulesPrompt}
                 return bestRow;
             },
 
-            _dexDoExport: async function (append, profile) {
+            _dexDoExport: async function (append, profile, signal) {
+                const sourceDoc = this.getDoc();
+                const fieldsAtStart = this._dexFields;
+                if (!sourceDoc || this._dexSourceDoc !== sourceDoc.id) return this.showToast('Vuelve a extraer los datos de este PDF.');
                 if (typeof XLSX === 'undefined') {
                     if (this.lazyLoad) await this.lazyLoad('xlsx');
                     else if (window.app && window.app.lazyLoad) await window.app.lazyLoad('xlsx');
@@ -8499,7 +8536,8 @@ ${rulesPrompt}
                 if (typeof XLSX === 'undefined') { this.showToast('No se pudo preparar la exportación a Excel.'); return; }
 
                 // Obtener campos normalizados (reusa cache compartido con _dexRenderResults)
-                let normalizedMap = await this._dexBuildProfileFields(profile);
+                let normalizedMap = await this._dexBuildProfileFields(profile, fieldsAtStart, this._dexRawSources, signal);
+                if (signal?.aborted || sourceDoc !== this.getDoc() || fieldsAtStart !== this._dexFields) return;
 
                 // Helpers de coincidencia estricta
                 const _normalizeText = (s) => {
@@ -8933,6 +8971,11 @@ ${rulesPrompt}
 
                 // Combinar fields y staticFields
                 const allFields = [...fields];
+                const corrected = this._dexCorrections?.get(profile?.id);
+                if (corrected) for (const field of allFields) {
+                    const key = field.key.trim().toLowerCase();
+                    if (corrected.has(key)) field.value = corrected.get(key);
+                }
                 if (profile && profile.staticFields) {
                     profile.staticFields.forEach(sf => {
                         if (sf.column && sf.value !== undefined) {
@@ -8988,243 +9031,65 @@ ${rulesPrompt}
                         else if (window.app && window.app.lazyLoad) await window.app.lazyLoad('xlsx');
                     }
                     try {
-                        const sheetName = stored.sheet || (profile && profile.sheet) || '';
-                        console.log('[DEX Debug] Iniciando exportación/append:', {
-                            path: stored.path || '(sin ruta local)',
-                            sheetName: sheetName || '(primera hoja)',
-                            headerRow: stored.headerRow || profile.headerRow || 1,
-                            allFields: allFields
-                        });
-
-                        // Si hay path de disco, intentamos escribir directamente via openpyxl
-                        if (stored.path) {
-                            try {
-                                const rowData = {};
-                                allFields.forEach(f => {
-                                    rowData[f.key] = f.value;
-                                });
-
-                                console.log('[DEX Debug] Enviando a /excel/write-openpyxl...', {
-                                    path: stored.path, sheet: sheetName,
-                                    headerRow: stored.headerRow || profile.headerRow || 1,
-                                    rowDataKeys: Object.keys(rowData),
-                                    rowDataSample: Object.fromEntries(Object.entries(rowData).slice(0, 5))
-                                });
-                                const writeRes = await fetch(`${PROXY_BASE}/excel/write-openpyxl`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({
-                                        path: stored.path,
-                                        sheet: sheetName,
-                                        headerRow: stored.headerRow || profile.headerRow || 1,
-                                        rowData: rowData
-                                    })
-                                });
-                                const writeJ = await writeRes.json();
-                                if (writeJ.ok) {
-                                    console.log('[DEX Debug] Éxito al escribir via openpyxl:', writeJ);
-                                    this.showToast('Fila ' + writeJ.row + ' guardada en Excel.');
-                                    // Actualizar stored.data en segundo plano
-                                    try {
-                                        console.log('[DEX Debug] Actualizando binData en localStorage...');
-                                        const readR = await fetch(`${PROXY_BASE}/excel/read-file`, {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ path: stored.path })
-                                        });
-                                        const readJ = await readR.json();
-                                        if (readJ.data_base64) {
-                                            stored.data = atob(readJ.data_base64);
-                                            localStorage.setItem('dex_xl_' + profile.id, JSON.stringify(stored));
-                                            console.log('[DEX Debug] binData actualizado exitosamente.');
-                                        }
-                                    } catch(e) {
-                                        console.warn('[DEX Debug] Error al actualizar binData en segundo plano:', e);
-                                    }
-                                    return;
-                                } else {
-                                    throw new Error(writeJ.error || 'Error en backend');
+                        if (signal?.aborted || this.getDoc() !== sourceDoc || this._dexFields !== fieldsAtStart) return;
+                        const sheet = stored.sheet || profile?.sheet || '';
+                        let headerRow = Number(stored.headerRow || profile?.headerRow || 0);
+                        const rowData = Object.fromEntries(allFields.map(f => [f.key, f.value]));
+                        const link = stored.path;
+                        let result;
+                        if (!link) {
+                            if (!stored.data) throw new Error('No hay un libro vinculado.');
+                            const wb = XLSX.read(stored.data, {type:'binary', bookVBA:true, cellStyles:true});
+                            const ws = wb.Sheets[sheet || wb.SheetNames[0]];
+                            if (!ws) throw new Error('La hoja seleccionada ya no existe.');
+                            const rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:'', range:0});
+                            if (!headerRow) headerRow = 1 + this._dexAutoDetectHeaderRow(rows, profile?.fields);
+                            if (/\.xls$/i.test(stored.name) || location.protocol === 'file:') {
+                                if (wb.vbaraw || /\.xlsm$/i.test(stored.name)) throw new Error('Abre el editor de escritorio para conservar las macros del libro.');
+                                const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+                                const headers = (rows[headerRow - 1] || []).map(normalize);
+                                const next = Math.max(headerRow, XLSX.utils.decode_range(ws['!ref']).e.r + 1);
+                                let matched = false;
+                                for (const field of allFields) {
+                                    const col = headers.indexOf(normalize(field.key));
+                                    if (col < 0 || field.value == null || field.value === '') continue;
+                                    if (headers.lastIndexOf(headers[col]) !== col) throw new Error('Encabezado duplicado.');
+                                    XLSX.utils.sheet_add_aoa(ws, [[this._dexParseValue(field.value, field.key)]], {origin:{r:next,c:col}, dateNF:'dd/mm/yyyy'});
+                                    matched = true;
                                 }
-                            } catch(openpyxlErr) {
-                                console.warn('[DEX] openpyxl write falló, intentando SheetJS fallback:', openpyxlErr);
+                                if (!matched) throw new Error('Ningún campo coincide con los encabezados.');
+                                const date = headers.findIndex(k => k.includes('fecha') && (k.includes('atencion') || k.includes('servicio')));
+                                if (date >= 0 && !ws[XLSX.utils.encode_cell({r:next,c:date})]) XLSX.utils.sheet_add_aoa(ws, [[new Date()]], {origin:{r:next,c:date},dateNF:'dd/mm/yyyy'});
+                                const binary = XLSX.write(wb, {type:'binary',bookType:/\.xls$/i.test(stored.name) ? 'biff8' : 'xlsx'});
+                                result = {ok:true, row:next+1, data_base64:btoa(binary)};
                             }
                         }
-
-                        // Fallback con SheetJS
-                        console.log('[DEX Debug] Iniciando fallback con SheetJS...');
-                        let binData = stored.data;
-                        if (!binData && stored.path) {
-                            try {
-                                console.log('[DEX Debug] binData ausente, leyendo del disco via /excel/read-file...');
-                                const readR = await fetch(`${PROXY_BASE}/excel/read-file`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ path: stored.path })
+                        if (!result) {
+                            const response = await fetch(PROXY_BASE + '/excel/write-openpyxl', {
+                                method:'POST', headers:{'Content-Type':'application/json'},
+                                body: JSON.stringify({path:link || '', sheet, headerRow:headerRow || 1, rowData,
+                                    ...(link ? {} : {workbook:btoa(stored.data)})})
+                            });
+                            result = await response.json();
+                            if (!response.ok || !result.ok) throw new Error(result.error || 'Comprueba el libro antes de reintentar.');
+                        }
+                        if (!link) {
+                            const data = atob(result.data_base64);
+                            saveAs(new Blob([Uint8Array.from(data, c => c.charCodeAt(0))], {type:'application/octet-stream'}), stored.name);
+                            stored.data = data;
+                        }
+                        this.showToast('Fila ' + result.row + (link ? ' guardada en Excel.' : ' exportada en ' + stored.name));
+                        try {
+                            if (link) {
+                                const refreshed = await fetch(PROXY_BASE + '/excel/read-file', {
+                                    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:link})
                                 });
-                                const readJ = await readR.json();
-                                if (readJ.data_base64) {
-                                    binData = atob(readJ.data_base64);
-                                    stored.data = binData;
-                                    localStorage.setItem('dex_xl_' + profile.id, JSON.stringify(stored));
-                                    console.log('[DEX Debug] Leído binData del disco para fallback.');
-                                }
-                            } catch(e) {
-                                console.error('[DEX] Fallback data read error:', e);
+                                const data = await refreshed.json();
+                                if (!data.data_base64) return;
+                                stored.data = atob(data.data_base64);
                             }
-                        }
-                        if (!binData) throw new Error('No hay datos binarios del Excel en memoria.');
-                        const wb = XLSX.read(binData, { type: 'binary' });
-                        const resolvedSheetName = sheetName && wb.SheetNames.includes(sheetName) ? sheetName : wb.SheetNames[0];
-                        const ws = wb.Sheets[resolvedSheetName];
-
-                        // Leer hoja como array de arrays
-                        const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-                        const configuredRow = stored.headerRow ? parseInt(stored.headerRow)
-                            : (profile && profile.headerRow ? parseInt(profile.headerRow) : 0);
-                        const headerRow0 = configuredRow > 0
-                            ? configuredRow - 1
-                            : this._dexAutoDetectHeaderRow(aoa, profile ? profile.fields : null);
-                        
-                        console.log('[DEX Debug] SheetJS Fallback - Fila de cabecera detectada en index:', headerRow0);
-                        if (aoa.length <= headerRow0) { this.showToast('❌ Hoja sin filas suficientes.'); return; }
-                        const headers = aoa[headerRow0].map(h => String(h).trim());
-                        console.log('[DEX Debug] SheetJS Fallback - Cabeceras de columna:', headers);
-
-                        // Encontrar columna NOMBRE para detectar siguiente fila vacía
-                        const nombreCol = headers.findIndex(h => /^nombre$/i.test(h));
-                        let nextRow = aoa.length;
-                        if (nombreCol >= 0) {
-                            for (let r = headerRow0 + 1; r < aoa.length; r++) {
-                                const cellVal = aoa[r][nombreCol];
-                                if (cellVal === '' || cellVal === null || cellVal === undefined) {
-                                    nextRow = r;
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Helper para limpiar strings en JS
-                        const cleanStrJS = (s) => {
-                            if (!s) return "";
-                            return String(s).trim().toLowerCase()
-                                .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-                                .replace(/[^a-z0-9]/g, "");
-                        };
-
-                        // Construir nueva fila según encabezados
-                        const newRow = new Array(headers.length).fill('');
-                        allFields.forEach(f => {
-                            const normKey = cleanStrJS(f.key);
-                            const colIdx = headers.findIndex(h => cleanStrJS(h) === normKey);
-                            if (colIdx >= 0) {
-                                newRow[colIdx] = this._dexParseValue(f.value, f.key);
-                                console.log(`[DEX Debug] SheetJS Fallback - Escrito campo '${f.key}' en Col ${colIdx+1} ('${headers[colIdx]}')`);
-                            } else {
-                                console.log(`[DEX Debug] SheetJS Fallback - Campo '${f.key}' sin columna correspondiente.`);
-                            }
-                        });
-
-                        // FECHA DE ATENCION → fecha de hoy
-                        const fechaAtIdx = headers.findIndex(h => {
-                            const normH = cleanStrJS(h);
-                            return normH.includes('fecha') && (normH.includes('atencion') || normH.includes('servicio'));
-                        });
-                        if (fechaAtIdx >= 0) {
-                            newRow[fechaAtIdx] = new Date();
-                            console.log(`[DEX Debug] SheetJS Fallback - Auto-completada fecha de atención en Col ${fechaAtIdx+1}`);
-                        }
-
-                        // Insertar en aoa
-                        if (nextRow >= aoa.length) {
-                            aoa.push(newRow);
-                        } else {
-                            aoa[nextRow] = newRow;
-                        }
-                        console.log('[DEX Debug] SheetJS Fallback - Insertado en fila:', nextRow + 1);
-
-                        // Reconstruir worksheet preservando filas anteriores
-                        const newWs = XLSX.utils.aoa_to_sheet(aoa);
-
-                        if (ws['!merges']) newWs['!merges'] = ws['!merges'];
-                        if (ws['!cols'])   newWs['!cols']   = ws['!cols'];
-                        if (ws['!rows'])   newWs['!rows']   = ws['!rows'];
-
-                        wb.Sheets[resolvedSheetName] = newWs;
-
-                        const colLetter = (n) => { let s=''; while(n>=0){s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26)-1;} return s; };
-                        allFields.forEach(f => {
-                            const normKey = cleanStrJS(f.key);
-                            const colIdx = headers.findIndex(h => cleanStrJS(h) === normKey);
-                            if (colIdx < 0) return;
-                            const parsed = this._dexParseValue(f.value, f.key);
-                            if (parsed instanceof Date) {
-                                const cellRef = colLetter(colIdx) + (nextRow + 1);
-                                if (newWs[cellRef]) newWs[cellRef].z = 'dd/mm/yyyy';
-                            }
-                        });
-                        if (fechaAtIdx >= 0) {
-                            const cellRef = colLetter(fechaAtIdx) + (nextRow + 1);
-                            if (newWs[cellRef]) newWs[cellRef].z = 'dd/mm/yyyy';
-                        }
-
-                        const bookType = (stored.name || '').toLowerCase().endsWith('.xlsm') ? 'xlsm' : 'xlsx';
-                        const newBin = XLSX.write(wb, { type: 'binary', bookType });
-                        stored.data = newBin;
-                        localStorage.setItem('dex_xl_' + profile.id, JSON.stringify(stored));
-
-                        if (stored.path) {
-                            const _isCloud = ['onedrive','sharepoint','teams'].some(kw => stored.path.toLowerCase().includes(kw));
-                            try {
-                                if (_isCloud) {
-                                    // Para rutas cloud: re-intentar con openpyxl (evita bloqueo SharePoint)
-                                    console.log('[DEX Debug] Path cloud detectado, usando write-openpyxl para fallback...');
-                                    const rowData2 = {};
-                                    allFields.forEach(f2 => { rowData2[f2.key] = f2.value; });
-                                    const wr2 = await fetch(`${PROXY_BASE}/excel/write-openpyxl`, {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                            path: stored.path,
-                                            sheet: resolvedSheetName,
-                                            header_row: headerRow0 + 1,
-                                            data: rowData2
-                                        })
-                                    });
-                                    const wr2J = await wr2.json();
-                                    if (wr2J.ok) {
-                                        this.showToast('✅ Guardado (cloud) fila ' + wr2J.row + ' en "' + wr2J.sheet + '"');
-                                        return;
-                                    }
-                                    throw new Error(wr2J.error || 'Error openpyxl cloud');
-                                }
-                                // Ruta local: write-direct (bytes SheetJS)
-                                console.log('[DEX Debug] Guardando fallback via /excel/write-direct...');
-                                const u8arr = new Uint8Array(newBin.length);
-                                for (let i = 0; i < newBin.length; i++) u8arr[i] = newBin.charCodeAt(i) & 0xff;
-                                let b64 = ''; const CHUNK = 8192;
-                                for (let i = 0; i < u8arr.length; i += CHUNK)
-                                    b64 += btoa(String.fromCharCode(...u8arr.subarray(i, i + CHUNK)));
-                                const wr = await fetch(`${PROXY_BASE}/excel/write-direct`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ path: stored.path, data_base64: b64 })
-                                });
-                                const wrJ = await wr.json();
-                                if (wrJ.ok) {
-                                    console.log('[DEX Debug] Fallback guardado exitosamente.');
-                                    this.showToast('✅ Guardado en disco: fila ' + (nextRow+1) + ' en "' + resolvedSheetName + '"');
-                                } else {
-                                    throw new Error(wrJ.error || 'Error desconocido');
-                                }
-                            } catch(writeErr) {
-                                console.error('[DEX] Escritura a disco falló, descargando:', writeErr);
-                                XLSX.writeFile(wb, stored.name);
-                                this.showToast('⚠️ No se pudo escribir al disco, se descargó el archivo.');
-                            }
-                        } else {
-                            XLSX.writeFile(wb, stored.name);
-                            this.showToast('✅ Fila ' + (nextRow+1) + ' exportada en ' + stored.name);
-                        }
+                            if (profile?.id && localStorage.getItem('dex_xl_' + profile.id)) localStorage.setItem('dex_xl_' + profile.id, JSON.stringify(stored));
+                        } catch (_) { this.showToast('Fila guardada. No se pudo actualizar la copia local.'); }
                     } catch(err) {
                         console.error('[DEX] ❌ Error en doAppend:', err);
                         this.showToast('❌ Error: ' + err.message);
@@ -9232,14 +9097,14 @@ ${rulesPrompt}
                 };
 
                 if (stored) {
-                    doAppend(stored);
+                    await doAppend(stored);
                     return;
                 }
 
                 // Sin archivo vinculado → picker
                 console.log('[DEX Debug] Sin archivo vinculado en almacenamiento local, abriendo selector de archivo navegador.');
                 const inp = document.createElement('input');
-                inp.type = 'file'; inp.accept = '.xlsx,.xls';
+                inp.type = 'file'; inp.accept = '.xlsx,.xlsm,.xls';
                 inp.onchange = e => {
                     const file = e.target.files[0];
                     if (!file) return;
@@ -10059,13 +9924,14 @@ ${rulesPrompt}
                         buffer = (await this.decryptRecord(saved, ['buffer']))?.buffer;
                     }
                     if (!buffer) throw new Error('CLOSED_TAB_UNAVAILABLE');
-                    const file = new File([buffer], item.name, { type: 'application/pdf' });
-                    if (item.filePath) {
-                        file.path = item.filePath;
-                    }
-                    await this.openFile(file);
-                    if (item.currentIndex > 0 && typeof this.loadPage === 'function') {
-                        setTimeout(() => this.loadPage(item.currentIndex), 120);
+                    if (item.snapshot) {
+                        await this.restoreClosedDocument(item, buffer);
+                    } else {
+                        const file = new File([buffer], item.name, { type: 'application/pdf' });
+                        file._forceSameWindow = true;
+                        if (item.filePath) file.path = item.filePath;
+                        await this.openFile(file);
+                        if (item.currentIndex > 0) await this.loadPage?.(item.currentIndex);
                     }
                     this.showToast(`↩ Pestaña "${item.name}" reabierta`);
                     await this.releaseClosedTab?.(item);

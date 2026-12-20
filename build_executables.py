@@ -104,7 +104,7 @@ def write_version_info(output_path=VERSION_INFO_PATH):
           StringStruct('CompanyName', '{COMPANY_NAME}'),
           StringStruct('FileDescription', '{PRODUCT_NAME}'),
           StringStruct('FileVersion', '{file_version}'),
-          StringStruct('InternalName', 'AliothPDF'),
+          StringStruct('InternalName', 'AliothPDF.Profile1'),
           StringStruct('LegalCopyright', 'Open Source Project'),
           StringStruct('OriginalFilename', 'AliothPDF.exe'),
           StringStruct('ProductName', '{PRODUCT_NAME}'),
@@ -121,11 +121,9 @@ def write_version_info(output_path=VERSION_INFO_PATH):
     return path
 
 
-def generate_spec(output_name, include_personal_config, version_info_path=None):
+def generate_spec(output_name, personal, version_info_path=None):
     version_info_path = Path(version_info_path or write_version_info()).resolve()
     datas = list(DATA_FOLDERS)
-    if include_personal_config:
-        datas.append(('config.ini', '.'))
     datas_str = '[\n' + ''.join(f"        (r'{src}', r'{dst}'),\n" for src, dst in datas) + '    ]'
     spec_content = f'''# -*- mode: python ; coding: utf-8 -*-
 block_cipher = None
@@ -172,7 +170,7 @@ def clean_release_directory(directory):
                 pass
 
 
-def build_exe(output_name, include_personal_config, package_name):
+def build_exe(output_name, personal, package_name):
     os.environ.setdefault('SOURCE_DATE_EPOCH', '1793836800')
     os.environ['PYTHONHASHSEED'] = '0'
     subprocess.check_call([sys.executable,
@@ -181,22 +179,20 @@ def build_exe(output_name, include_personal_config, package_name):
         subprocess.check_call([shutil.which('pwsh') or 'powershell.exe', '-NoProfile', '-File',
                                os.path.join(BASE_DIR, 'sign_release.ps1'), '-Edition', 'host'], cwd=BASE_DIR)
     version_info_path = write_version_info()
-    spec_path = generate_spec(output_name, include_personal_config, version_info_path)
+    spec_path = generate_spec(output_name, personal, version_info_path)
     subprocess.check_call([sys.executable, '-m', 'PyInstaller', '--clean', '-y', spec_path], cwd=BASE_DIR)
     source = os.path.join(BASE_DIR, 'dist', f'{output_name}.exe')
     destination_dir = os.path.join(RELEASE_DIR, package_name)
     os.makedirs(destination_dir, exist_ok=True)
     destination = os.path.join(destination_dir, f'{output_name}.exe')
+    from PyInstaller.archive.readers import CArchiveReader
+    forbidden = [name for name in CArchiveReader(source).toc if (
+        Path(name.replace('\\', '/')).name.lower() in ('config.ini', 'preferences.json') or
+        'personal' in name.lower() or name.replace('\\', '/').lower().startswith('fonts/standard_fonts/') or
+        Path(name).suffix.lower() in ('.pfx', '.p12', '.key', '.jks', '.keystore'))]
+    if forbidden:
+        raise RuntimeError(f'{package_name} contains prohibited files: {forbidden}')
     shutil.copy2(source, destination)
-    if not include_personal_config:
-        from PyInstaller.archive.readers import CArchiveReader
-        names = CArchiveReader(destination).toc
-        forbidden = [name for name in names if (
-            Path(name.replace('\\', '/')).name.lower() in ('config.ini', 'preferences.json') or
-            'personal' in name.lower() or name.replace('\\', '/').lower().startswith('fonts/standard_fonts/') or
-            Path(name).suffix.lower() in ('.pfx', '.p12', '.key', '.jks', '.keystore'))]
-        if forbidden:
-            raise RuntimeError(f'Distribution contains prohibited files: {forbidden}')
     clean_release_directory(destination_dir)
     return destination
 

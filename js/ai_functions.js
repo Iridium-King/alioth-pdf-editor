@@ -41,6 +41,7 @@
 
                     if (isVisible) {
                         // Close panel
+                        window.aliothNano?.closeSettings();
                         panel.classList.remove('visible');
                         if (workspace && !this.aiPanelState.isFloating) {
                             workspace.classList.remove('ai-panel-open');
@@ -58,7 +59,7 @@
                         }
                         // Focus input
                         setTimeout(() => {
-                            if (panel.classList.contains('visible')) {
+                            if (panel.classList.contains('visible') && document.getElementById('ai-chat-provider')?.hidden) {
                                 document.getElementById('ai-input')?.focus();
                             }
                         }, 350);
@@ -83,6 +84,10 @@
                 // Escape key closes AI panel
                 document.addEventListener('keydown', function(e) {
                     if (e.key === 'Escape') {
+                        if (window.aliothNano?.closeSettings()) {
+                            document.getElementById('ai-settings-btn')?.focus();
+                            return;
+                        }
                         const panel = document.getElementById('ai-panel');
                         if (panel && panel.classList.contains('visible')) {
                             app.toggleAIPanel();
@@ -310,7 +315,7 @@
                         id: this.aiPanelState.currentConversationId || 'conv_' + Date.now(),
                         documentName: doc.name || 'Sin documento',
                         documentId: doc.id || null,
-                        messages: this.aiPanelState.messages,
+                        messages: this.aiPanelState.messages.filter(msg => !msg.replyInfo?.web),
                         preview: this.aiPanelState.messages[0]?.text?.substring(0, 80) || '',
                         timestamp: Date.now()
                     };
@@ -468,6 +473,46 @@
                     }
                 };
 
+                const chatProviders = {
+                    local: 'Local', gemini: 'Google', groq: 'Groq', mistral: 'Mistral',
+                    openrouter: 'OpenRouter', nvidia: 'NVIDIA', huggingface: 'Hugging Face'
+                };
+
+                const liveSources = new WeakMap();
+
+                function showSources(bubble, result) {
+                    if (!bubble || !result) return;
+                    const links = document.createElement('section');
+                    links.className = 'ai-sources';
+                    links.setAttribute('aria-label', 'Fuentes de internet');
+                    for (const source of result.sources) {
+                        if (!/^https:\/\/[a-z0-9.-]+\//i.test(source.url)) continue;
+                        const link = document.createElement('a');
+                        link.href = source.url;
+                        link.target = '_blank';
+                        link.rel = 'noopener noreferrer';
+                        link.textContent = source.title + ' ↗';
+                        links.append(link);
+                    }
+                    bubble.append(links);
+                    if (result.suggestions) {
+                        const suggestions = document.createElement('iframe');
+                        suggestions.title = 'Sugerencias de Google Search';
+                        suggestions.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+                        suggestions.referrerPolicy = 'no-referrer';
+                        suggestions.style.cssText = 'width:100%;height:100px;border:0;margin-top:6px';
+                        suggestions.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><base target="_blank">' + result.suggestions;
+                        bubble.append(suggestions);
+                    }
+                }
+
+                function withReplyLabel(bubble, info) {
+                    if (!info?.model || !Object.hasOwn(chatProviders, info.provider)) return bubble;
+                    const tone = info.provider === 'local' ? 'local' : 'cloud';
+                    const label = window.escapeHTML(info.model + ' · ' + chatProviders[info.provider] + (info.web ? ' · Web' : ''));
+                    return `<div class="ai-reply"><small class="ai-msg-meta ${tone}">${label}</small>${bubble}</div>`;
+                }
+
                 app.renderAIChatMessages = function () {
                     const chatArea = document.getElementById('ai-chat-area');
                     if (!chatArea) return;
@@ -502,8 +547,12 @@
                             `;
                         }
 
-                        return `<div class="ai-message ${typeClass}"${fontStyle}>${html}${actions}</div>`;
+                        const bubble = `<div data-message="${idx}" class="ai-message ${typeClass}"${fontStyle}>${html}${actions}</div>`;
+                        return withReplyLabel(bubble, msg.replyInfo);
                     }).join('');
+                    this.aiPanelState.messages.forEach((msg, idx) => {
+                        if (msg.replyInfo?.web) showSources(chatArea.querySelector('[data-message="' + idx + '"]'), liveSources.get(msg.replyInfo));
+                    });
 
                     chatArea.scrollTop = chatArea.scrollHeight;
                 };
@@ -542,7 +591,12 @@
 
                     // Try to get a Spanish voice
                     const voices = window.speechSynthesis.getVoices();
-                    const spanishVoice = voices.find(v => v.lang.includes('es'));
+                    const localVoice = msg.local || window.aliothNano?.mode === 'nano';
+                    const spanishVoice = voices.find(v => v.lang.startsWith('es') && (!localVoice || v.localService));
+                    if (localVoice && !spanishVoice) {
+                        this.showToast?.('No hay una voz local en español.');
+                        return;
+                    }
                     if (spanishVoice) utterance.voice = spanishVoice;
 
                     window.speechSynthesis.speak(utterance);
@@ -599,6 +653,7 @@
                 let retryNotice = null;
 
                 function setChatBusy(busy) {
+                    window.aliothNano?.setBusy(busy);
                     document.getElementById('ai-send-btn').hidden = busy;
                     document.getElementById('ai-stop-btn').hidden = !busy;
                 }
@@ -627,7 +682,7 @@
                     retry.textContent = 'Reintentar';
                     retry.addEventListener('click', () => {
                         if (activeChat) return;
-                        if (app.getDoc?.() !== question.doc) {
+                        if (question.doc && app.getDoc?.() !== question.doc) {
                             app.showToast?.('Vuelve al documento de la consulta para reintentar.');
                             return;
                         }
@@ -678,6 +733,7 @@
                     const started = performance.now();
                     for (let attempt = 0; attempt < 2; attempt++) {
                         signal.throwIfAborted();
+                        if (run.question.mode === 'nano' || !stillCurrent(run.question)) return { error: 'CHANGED' };
                         run.requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
                         let result;
                         try {
@@ -696,36 +752,93 @@
                         signal.throwIfAborted();
 
                         const mayRetry = result.error === 'PROVIDER_REQUEST_FAILED' || result.error === 'PROVIDER_NETWORK_ERROR';
-                        if (attempt || !mayRetry || performance.now() - started > 4000) return result;
+                        if (attempt || payload.web || !mayRetry || performance.now() - started > 4000) return result;
                         if (run.loading) run.loading.textContent = 'Reintentando la consulta…';
                         await waitForChatRetry(signal);
                     }
                 }
 
+                const policy = window.aliothChatPolicy;
+                let lastTopic = null;
+
                 async function prepareChat(question, signal) {
-                    const { doc, message } = question;
-                    const totalPages = doc?.pages?.length || 0;
-                    const extractedText = totalPages ? await app.extractTextFromAllPages(doc, signal) : '';
+                    const { scope, doc, page, mode } = question;
+                    if (scope.web && mode === 'nano') return { error: 'LOCAL_WEB' };
+                    if (scope.kind !== 'pdf') return { prompt: scope.prompt, images: [] };
+                    const total = doc?.pages?.length || 0;
+                    if (!total) return { error: 'NO_DOCUMENT' };
+                    if (page !== null && (page < 0 || page >= total)) return { error: 'PAGE_NOT_FOUND' };
+                    const text = await app.extractTextFromAllPages(doc, signal, page, scope.needsMatch ? scope.words : null);
                     signal.throwIfAborted();
-                    let context = '';
-                    if (extractedText) {
-                        const limitedText = extractedText.substring(0, 30000);
-                        context = '[DOCUMENTO - ' + totalPages + ' páginas]\n\n' + limitedText;
-                        if (limitedText.length < extractedText.length) context += '\n[Texto del documento recortado.]';
-                        context += '\n\nPREGUNTA DEL USUARIO:\n';
-                    } else if (totalPages) {
-                        context = '[DOCUMENTO SIN TEXTO EXTRAÍBLE - ' + totalPages + ' páginas]\n\n';
+                    if (scope.needsMatch && !text) return { error: 'UNRELATED' };
+                    if (scope.web) {
+                        const prompt = policy.webQuery(scope, text);
+                        return prompt ? { prompt, images: [], web: true } : { error: 'WEB_TOPIC' };
                     }
-                    const needsImages = totalPages > 0 && totalPages <= 10
-                        && (!extractedText || /imagen|visual|gráfico|foto|diagrama/i.test(message));
-                    const images = needsImages ? (await app.captureAllPagesAsImages(10, doc, signal)).map(image => image.data) : [];
-                    signal.throwIfAborted();
-                    return { prompt: context + message, images };
+                    if (mode === 'nano' && !text) return { error: 'NANO_NO_TEXT' };
+                    if (mode === 'nano' && text.length > 30000) return { error: 'NANO_TOO_LONG' };
+                    const images = [];
+                    if (mode !== 'nano' && (!text || scope.visual)) {
+                        if (page === null && total > 10) return { error: 'SELECT_PAGE' };
+                        const captured = await app.captureAllPagesAsImages(10, doc, signal, page);
+                        signal.throwIfAborted();
+                        if (!captured.length) return { error: 'NO_IMAGE' };
+                        images.push(...captured.map(image => image.data));
+                    }
+                    const title = page === null ? 'PDF de ' + total + ' páginas' : 'Página ' + (page + 1);
+                    const source = text.slice(0, 30000) + (text.length > 30000 ? '\n[Texto recortado]' : '');
+                    const task = scope.needsMatch ? 'Consulta o ampliación vinculada al PDF' : 'Consulta del PDF';
+                    const prompt = title + '\n' + source + '\n\n' + task + ':\n' + scope.message
+                        + (scope.followup ? '\nSeguimiento: ' + scope.followup : '');
+                    return { prompt, images };
+                }
+
+                function stillCurrent(question) {
+                    return question.mode === window.aliothNano?.mode && window.aliothLegal?.isAiEnabled(localStorage)
+                        && (!question.doc || app.getDoc?.() === question.doc);
+                }
+
+                async function answerChat(run, payload) {
+                    const { question, controller, loading } = run;
+                    const { signal } = controller;
+                    const { mode, scope } = question;
+                    const localOnly = mode === 'nano';
+                    const nano = window.aliothNano;
+                    const simple = !payload.web && !payload.images.length && !scope.complex && payload.prompt.length <= 8000;
+                    if (mode === 'auto' && simple && !nano.ready) {
+                        await nano.waitForStart(signal);
+                        if (!stillCurrent(question)) return { error: 'CHANGED' };
+                    }
+                    if (localOnly || (mode === 'auto' && simple && nano.ready)) {
+                        if (payload.prompt.length > 48000) return { error: 'NANO_TOO_LONG' };
+                        if (loading) loading.textContent = 'Respondiendo en este equipo…';
+                        const localSignal = localOnly ? signal : AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+                        let result;
+                        try {
+                            result = await nano.ask(payload.prompt, localSignal);
+                            if (/^NECESITA_NUBE\b/.test(result.text?.trim())) result = { error: 'NANO_COMPLEX' };
+                        } catch (error) {
+                            signal.throwIfAborted();
+                            if (!localSignal.aborted) throw error;
+                            result = { error: 'NANO_TIMEOUT' };
+                        }
+                        signal.throwIfAborted();
+                        if (result.success) return { ...result, model: 'Gemini Nano', provider: 'local' };
+                        if (localOnly || !/^NANO_(?:COMPLEX|FAILED|TOO_LONG|TIMEOUT|CLOSED|NOT_READY|BUSY)$/.test(result.error)) return result;
+                    }
+                    if (!['auto', 'cloud'].includes(mode) || !stillCurrent(question)) return { error: 'CHANGED' };
+                    if (loading) loading.textContent = payload.web ? 'Buscando fuentes en internet…' : 'Consultando la nube…';
+                    return requestChat(run, { ...payload, preferredProvider: payload.web ? 'gemini' :
+                        localStorage.getItem('alioth_default_ai_provider') || 'gemini' });
                 }
 
                 async function runChat(question) {
                     if (!window.aliothLegal?.isAiEnabled(localStorage)) {
                         app.addAIChatMessage('Activa las funciones de IA para usar el chat.', 'ai-error', false);
+                        return;
+                    }
+                    if (question.mode !== window.aliothNano?.mode) {
+                        app.showToast?.('Vuelve al modo de chat original para reintentar.');
                         return;
                     }
                     dismissChatRetry();
@@ -734,23 +847,67 @@
                     activeChat = run;
                     run.loading?.setAttribute('role', 'status');
                     setChatBusy(true);
-                    run.timeout = setTimeout(() => cancelChat(run, 'La consulta tardó demasiado. Puedes reintentar.'), 26000);
+                    run.timeout = setTimeout(() => cancelChat(run, 'La consulta tardó demasiado. Puedes reintentar.'),
+                        { nano: 155000, auto: 36000, cloud: 26000 }[question.mode]);
                     const { signal } = run.controller;
                     try {
-                        question.payload ??= await prepareChat(question, signal);
+                        const payload = await prepareChat(question, signal);
                         signal.throwIfAborted();
-                        if (run.loading) run.loading.textContent = 'Esperando respuesta…';
-                        const result = await requestChat(run, {
-                            ...question.payload,
-                            preferredProvider: localStorage.getItem('alioth_default_ai_provider') || 'gemini'
-                        });
+                        const started = performance.now();
+                        const result = !stillCurrent(question) ? { error: 'CHANGED' } : payload.error ? payload : await answerChat(run, payload);
                         signal.throwIfAborted();
+                        if (!stillCurrent(question)) {
+                            app.addAIChatMessage('Cambió el documento o el modo del chat. Vuelve a enviar la consulta.', 'ai-error', false);
+                            return;
+                        }
+                        if (result.error === 'UNRELATED' || /^FUERA_DE_ALCANCE\b/i.test(result.text?.trim())) {
+                            app.addAIChatMessage(policy.limit, 'ai');
+                            return;
+                        }
+                        if (result.success && payload.web && !result.sources?.length) {
+                            app.addAIChatMessage('No encontré fuentes verificables para esta búsqueda.', 'ai-error', false);
+                            return;
+                        }
                         if (result.success && typeof result.text === 'string' && result.text.trim()) {
-                            app.addAIChatMessage(result.text, 'ai');
+                            const replyInfo = { model: result.model, provider: result.provider };
+                            if (payload.web) replyInfo.web = true;
+                            window.__aliothDiag?.trace('AI-CHAT', 'response', {
+                                ...replyInfo,
+                                alternative: result.alternative === true,
+                                durationMs: Math.round(performance.now() - started)
+                            });
+                            const id = app.addAIChatMessage(result.text, 'ai', true, replyInfo);
+                            if (payload.web) {
+                                liveSources.set(replyInfo, { sources: result.sources, suggestions: result.suggestions });
+                                showSources(document.getElementById(id), result);
+                                document.getElementById(id)?.scrollIntoView({ block: 'nearest' });
+                            }
+                            if (question.doc) {
+                                lastTopic = { doc: new WeakRef(question.doc), chat: app.aiPanelState.messages, mode: question.mode,
+                                    scope: { ...question.scope, page: question.page } };
+                            } else lastTopic = null;
                             return;
                         }
 
                         const messages = {
+                            LOCAL_WEB: 'Solo local bloquea internet. Para buscar con fuentes, elige Automático o Nube.',
+                            WEB_KEY_REQUIRED: 'Para buscar en internet, agrega una clave de Gemini en Preferencias → API Keys.',
+                            WEB_NO_SOURCES: 'No encontré fuentes verificables para esta búsqueda.',
+                            WEB_TOPIC: 'Indica un tema breve del PDF, sin enlaces ni datos personales.',
+                            CHANGED: 'Cambió el documento o el modo del chat. Vuelve a enviar la consulta.',
+                            NO_DOCUMENT: 'Abre un PDF para consultar su contenido o un tema relacionado.',
+                            SELECT_PAGE: 'Indica una página para analizar su imagen. También puedes aplicar OCR.',
+                            NO_IMAGE: 'No pude obtener la imagen de la página.',
+                            PAGE_NOT_FOUND: 'Esa página no existe en el PDF abierto.',
+                            NANO_NO_TEXT: 'No hay texto extraíble. Usa OCR o pega el texto en el chat.',
+                            NANO_TOO_LONG: 'El texto supera la capacidad local. Pide «Resume esta página» o envía un fragmento.',
+                            NANO_COMPLEX: 'Nano necesita una petición más sencilla. En Solo local no se consulta la nube.',
+                            NANO_BLOCKED: 'Chrome ha bloqueado esta consulta. No se ha enviado a la nube.',
+                            NANO_CLOSED: 'Se cerró la conexión local. Reintenta en Ajustes del chat.',
+                            NANO_NOT_READY: 'Espera a que Gemini Nano esté listo.',
+                            NANO_FAILED: 'Gemini Nano no pudo generar una respuesta local.',
+                            NANO_TIMEOUT: 'Gemini Nano tardó demasiado en responder.',
+                            NANO_BUSY: 'Gemini Nano aún está procesando otra respuesta.',
                             PROVIDER_KEY_REQUIRED: 'Vincula una clave API en Preferencias para usar el chat.',
                             PROVIDER_AUTH_FAILED: 'No fue posible autenticar los proveedores configurados. Revisa tus claves en Preferencias.',
                             PROVIDER_PAYMENT_REQUIRED: 'El proveedor requiere revisar la facturación de tu cuenta.',
@@ -758,6 +915,10 @@
                             PROVIDER_TIMEOUT: 'Los modelos disponibles tardaron demasiado en responder.',
                             INVALID_AI_CHAT: 'No se pudo enviar la consulta. Intenta con un mensaje más corto o vuelve a abrir el PDF.'
                         };
+                        if (['LOCAL_WEB', 'WEB_TOPIC', 'CHANGED', 'NO_DOCUMENT', 'SELECT_PAGE', 'PAGE_NOT_FOUND'].includes(result.error)) {
+                            app.addAIChatMessage(messages[result.error], 'ai-error', false);
+                            return;
+                        }
                         showChatRetry(question, messages[result.error] || 'Ningún modelo disponible pudo responder.');
                         if (result.error === 'PROVIDER_KEY_REQUIRED') app.showApiKeyPrompt();
                     } catch (error) {
@@ -778,12 +939,31 @@
                         this.addAIChatMessage('Activa las funciones de IA para usar el chat.', 'ai-error', false);
                         return;
                     }
+                    const nano = window.aliothNano;
+                    if (!nano || !policy) return this.showToast?.('El chat aún se está iniciando.');
+                    const mode = nano.mode;
+                    const previous = lastTopic && lastTopic.chat === this.aiPanelState.messages && lastTopic.mode === mode
+                        && lastTopic.doc.deref() === this.getDoc?.() ? lastTopic.scope : null;
+                    const scope = quickActions.has(message)
+                        ? { kind: 'pdf', message, page: null, complex: /detalladamente|estructura|estructurado/.test(message) }
+                        : policy.classify(message, previous, mode, nano.ready, this.aiPanelState.messages.findLast(msg => msg.replyInfo)?.replyInfo);
+                    if (!scope.reply && mode === 'nano' && !nano.ready && !scope.web) {
+                        this.showToast?.(nano.statusText);
+                        return;
+                    }
+                    const doc = scope.kind === 'pdf' ? this.getDoc?.() : null;
+                    const page = scope.page === 'current' ? (doc?.currentIndex ?? 0) : scope.page;
                     this.addAIChatMessage(message, 'user');
                     if (!overrideMessage) {
                         input.value = '';
                         input.style.height = 'auto';
                     }
-                    return runChat({ doc: this.getDoc?.(), message });
+                    dismissChatRetry();
+                    if (scope.reply) {
+                        this.addAIChatMessage(scope.reply, 'ai');
+                        return;
+                    }
+                    return runChat({ doc, message, mode, page, scope });
                 };
 
                 // ============================================================
@@ -879,20 +1059,15 @@
                 // ============================================================
                 // QUICK ACTIONS (Resumir, Analizar, Extraer, Traducir)
                 // ============================================================
-                app.aiQuickAction = async function (action) {
-                    // Get prompts for each action - Direct references to the open document
-                    const prompts = {
-                        'resumir': 'Analiza el documento que estoy visualizando y genera un resumen en puntos clave y concisos.',
-                        'analizar': 'Analiza detalladamente la estructura, el contenido y los puntos más importantes de este documento que tengo abierto.',
-                        'extraer': 'Extrae todos los datos relevantes (nombres, fechas, números, direcciones, tablas o cualquier dato importante) que aparezcan en este documento.',
-                        'traducir': 'Traduce todo el contenido de este documento al inglés, manteniendo el sentido y el formato original.'
-                    };
-
-                    const prompt = prompts[action] || '';
-                    if (!prompt) return;
-
-                    // Send the direct prompt (The vision system will automatically include the document image)
-                    this.sendAIMessage(prompt);
+                const prompts = {
+                    'resumir': 'Analiza el documento que estoy visualizando y genera un resumen en puntos clave y concisos.',
+                    'analizar': 'Analiza detalladamente la estructura, el contenido y los puntos más importantes de este documento que tengo abierto.',
+                    'extraer': 'Extrae todos los datos relevantes (nombres, fechas, números, direcciones, tablas o cualquier dato importante) que aparezcan en este documento.',
+                    'traducir': 'Traduce todo el contenido de este documento al inglés, manteniendo el sentido y el formato original.'
+                };
+                const quickActions = new Set(Object.values(prompts));
+                app.aiQuickAction = function (action) {
+                    if (Object.hasOwn(prompts, action)) return this.sendAIMessage(prompts[action]);
                 };
 
                 // ============================================================
@@ -904,14 +1079,15 @@
                 // ============================================================
                 // EXTRACT TEXT FROM ALL PAGES (Reads entire document)
                 // ============================================================
-                app.extractTextFromAllPages = async function (doc = this.getDoc?.(), signal) {
+                app.extractTextFromAllPages = async function (doc = this.getDoc?.(), signal, pageIndex = null, terms = null) {
                     if (!doc?.pages?.length) return '';
                     const sections = [];
                     let characters = 0;
                     for (const [index, record] of doc.pages.entries()) {
+                        if (pageIndex !== null && index !== pageIndex) continue;
                         signal?.throwIfAborted();
                         let text = record.textContent?.trim() || '';
-                        const source = doc.sources[record.sourceId];
+                        const source = doc.sources?.[record.sourceId];
                         if (!text && source) {
                             try {
                                 const pdf = await this.loadSourcePdf(source);
@@ -925,7 +1101,7 @@
                                 console.warn('No se pudo extraer texto de una página para el chat:', error.name);
                             }
                         }
-                        if (!text) continue;
+                        if (!text || (terms && !policy.matches(terms, text))) continue;
                         const section = 'PÁGINA ' + (index + 1) + ' DE ' + doc.pages.length + '\n' + text;
                         sections.push(section);
                         characters += section.length + 2;
@@ -934,9 +1110,12 @@
                     return sections.join('\n\n');
                 };
 
-                app.captureAllPagesAsImages = async function (maxPages = 10, doc = this.getDoc?.(), signal) {
+                app.captureAllPagesAsImages = async function (maxPages = 10, doc = this.getDoc?.(), signal, pageIndex = null) {
                     if (!doc?.pages?.length) return [];
-                    const images = await Promise.all(doc.pages.slice(0, maxPages).map(async (record, index) => {
+                    const first = pageIndex ?? 0;
+                    const pages = doc.pages.slice(first, first + (pageIndex === null ? maxPages : 1));
+                    const images = await Promise.all(pages.map(async (record, offset) => {
+                        const index = first + offset;
                         signal?.throwIfAborted();
                         if (record.canvas) {
                             return { page: index + 1, data: record.canvas.toDataURL('image/jpeg', 0.8).split(',')[1] };
@@ -1043,7 +1222,7 @@
                 // ADD CHAT MESSAGE (UI Helper) - ENHANCED
                 // ============================================================
                 let aiMessageSequence = 0;
-                app.addAIChatMessage = function (text, type, record = true) {
+                app.addAIChatMessage = function (text, type, record = true, replyInfo) {
                     const chatArea = document.getElementById('ai-chat-area');
                     if (!chatArea) return null;
 
@@ -1055,6 +1234,8 @@
                         this.aiPanelState.messages.push({
                             id: id,
                             type: type === 'user' ? 'user' : 'ai',
+                            local: replyInfo?.provider === 'local' || (!replyInfo && window.aliothNano?.mode !== 'cloud'),
+                            replyInfo,
                             text: text,
                             timestamp: Date.now()
                         });
@@ -1097,7 +1278,7 @@
                         </div>
                     `;
 
-                    chatArea.insertAdjacentHTML('beforeend', html);
+                    chatArea.insertAdjacentHTML('beforeend', withReplyLabel(html, replyInfo));
                     chatArea.scrollTop = chatArea.scrollHeight;
 
                     return id;

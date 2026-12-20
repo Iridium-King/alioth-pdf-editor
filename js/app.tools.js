@@ -7056,7 +7056,7 @@ Object.assign(app, {
              * Saves the current state to history for undo/redo
              * Maintains a maximum of 50 history states
              */
-            saveState: function (docId = this.activeDocId, { skipDuplicate = false } = {}) {
+            saveState: function (docId = this.activeDocId, { skipDuplicate = false, initial = false } = {}) {
                 const doc = this.getDocumentById ? this.getDocumentById(docId) : this.getDoc(); if (!doc) return;
                 // Excluir propiedades de caché del historial (no son parte del estado del documento)
                 const _cacheKeys = ['_thumbCache', '_thumbCacheObjects', '_bgBitmap', '_bgBitmapScale', '_bgBitmapW', '_bgBitmapH'];
@@ -7088,7 +7088,7 @@ Object.assign(app, {
                     }
                 }
                 this.trimDocumentHistory(doc);
-                if (this.markDocumentChanged) this.markDocumentChanged(doc.id, 'history');
+                if (!initial && this.markDocumentChanged) this.markDocumentChanged(doc.id, 'history');
                 this.updateUndoRedoUI();
             },
 
@@ -7096,7 +7096,7 @@ Object.assign(app, {
                 const historyBytes = () => {
                     const seen = new Set();
                     let bytes = doc.history.reduce((sum, value) => sum + value.length * 2, 0);
-                    for (const snapshot of Object.values(doc._historyBuffers || {})) {
+                    for (const entry of Object.values(doc._historyBuffers || {})) for (const snapshot of entry.changes || [entry]) {
                         for (const buffer of [snapshot.beforeBuffer, snapshot.afterBuffer, snapshot.buffer,
                             snapshot.beforeOriginalBuffer, snapshot.afterOriginalBuffer]) {
                             if (buffer && !seen.has(buffer)) { seen.add(buffer); bytes += buffer.byteLength || 0; }
@@ -7135,13 +7135,21 @@ Object.assign(app, {
                 this._saveStateTimers.set(docId, timer);
             },
 
+            _restoreIndexEntries: function (doc, entries) {
+                if (!entries) return;
+                doc.indexEntries = entries.map(e => ({ ...e }));
+                this.indexEntries = doc.indexEntries.slice();
+                this.renderIndexEntries?.();
+                this.updateIndexCount?.();
+            },
+
             undo: function () {
                 const doc = this.getDoc();
                 if (!doc || doc.historyIndex <= 0) return;
                 // Si el estado actual modificó bytes del PDF, restaurar el extremo anterior.
                 const curIdx = doc.historyIndex;
-                if (doc._historyBuffers && doc._historyBuffers[curIdx]) {
-                    const snapshot = doc._historyBuffers[curIdx];
+                const entry = doc._historyBuffers?.[curIdx];
+                for (const snapshot of entry?.changes || (entry ? [entry] : [])) {
                     const previousBuffer = snapshot.beforeBuffer || snapshot.buffer;
                     if (previousBuffer && doc.sources[snapshot.sourceId]) {
                         const source = doc.sources[snapshot.sourceId];
@@ -7155,6 +7163,7 @@ Object.assign(app, {
                 const state = JSON.parse(doc.history[doc.historyIndex]);
                 this.releaseDocumentThumbnails?.(doc);
                 doc.pages = state;
+                this._restoreIndexEntries(doc, entry?.beforeIndex);
                 // Invalidar cachés de miniaturas y bitmaps de fondo
                 if (Array.isArray(doc.pages)) {
                     doc.pages.forEach(p => {
@@ -7188,8 +7197,9 @@ Object.assign(app, {
                 if (!doc || doc.historyIndex >= doc.history.length - 1) return;
                 doc.historyIndex++;
                 // Los snapshots transaccionales conservan el PDF posterior para rehacer.
-                const snapshot = doc._historyBuffers && doc._historyBuffers[doc.historyIndex];
-                if (snapshot && snapshot.afterBuffer && doc.sources[snapshot.sourceId]) {
+                const entry = doc._historyBuffers?.[doc.historyIndex];
+                for (const snapshot of entry?.changes || (entry ? [entry] : [])) {
+                    if (!snapshot.afterBuffer || !doc.sources[snapshot.sourceId]) continue;
                     const source = doc.sources[snapshot.sourceId];
                     this.releasePdfSource?.(source);
                     source.doc = null;
@@ -7199,6 +7209,7 @@ Object.assign(app, {
                 const state = JSON.parse(doc.history[doc.historyIndex]);
                 this.releaseDocumentThumbnails?.(doc);
                 doc.pages = state;
+                this._restoreIndexEntries(doc, entry?.afterIndex);
                 // Invalidar cachés de miniaturas y bitmaps de fondo
                 if (Array.isArray(doc.pages)) {
                     doc.pages.forEach(p => {

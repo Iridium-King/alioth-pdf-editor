@@ -21,6 +21,54 @@ Object.assign(app, {
                 return false;
             },
 
+            _applyNativeCommentEdits: function (out, copied) {
+                const { PDFName, PDFHexString, PDFRef, PDFDict } = PDFLib;
+                const key = PDFName.of;
+                const rawId = ref => ref instanceof PDFRef ? ref.objectNumber + 'R' + (ref.generationNumber || '') : null;
+                for (const { source, page, record } of copied) {
+                    const hidden = new Set(Object.keys(record.hiddenNativeAnnotIds || {}).filter(id => record.hiddenNativeAnnotIds[id]));
+                    const mods = record.modifiedNativeComments || {};
+                    if (!hidden.size && !Object.keys(mods).length) continue;
+                    const original = source.node.Annots(), output = page.node.Annots();
+                    if (!original || !output || output.size() < original.size()) throw new Error('ANNOTATION_SOURCE_UNAVAILABLE');
+                    const entries = [];
+                    for (let i = 0; i < original.size(); i++) {
+                        const item = original.lookup(i);
+                        if (!(item instanceof PDFDict)) continue;
+                        const id = rawId(original.get(i)) || 'annot_' + record.pageIndex + '_' + i;
+                        entries.push({ i, id, parent: rawId(item.get(key('Parent'))) || rawId(item.get(key('IRT'))) });
+                    }
+                    for (const id of [...hidden, ...Object.keys(mods)]) {
+                        if (!entries.some(e => e.id === id)) throw new Error('ANNOTATION_NOT_FOUND');
+                    }
+                    let previous;
+                    do {
+                        previous = hidden.size;
+                        for (const entry of entries) if (hidden.has(entry.parent)) hidden.add(entry.id);
+                    } while (hidden.size !== previous);
+                    for (const { i, id } of entries.reverse()) {
+                        if (hidden.has(id)) {
+                            const ref = output.get(i);
+                            output.remove(i);
+                            if (ref instanceof PDFRef) out.context.delete(ref);
+                            continue;
+                        }
+                        const mod = mods[id];
+                        if (!mod) continue;
+                        const item = output.lookup(i, PDFDict);
+                        if (mod.text != null) item.set(key('Contents'), PDFHexString.fromText(String(mod.text)));
+                        if (mod.author != null) item.set(key('T'), PDFHexString.fromText(String(mod.author)));
+                        const detail = { r: mod.replies || [], rx: mod.reactions || {}, partReactions: mod.partReactions || {} };
+                        item.set(key('Subj'), PDFHexString.fromText(JSON.stringify(detail)));
+                        const flags = item.lookup(key('F'))?.asNumber?.() || 0;
+                        item.set(key('F'), out.context.obj(mod.resolved ? flags | 2 : flags & ~2));
+                        if (/^#[a-f0-9]{6}$/i.test(mod.color)) {
+                            item.set(key('C'), out.context.obj([1, 3, 5].map(n => parseInt(mod.color.slice(n, n + 2), 16) / 255)));
+                        }
+                    }
+                }
+            },
+
             _restoreCopiedLinkTargets: function (out, copied) {
                 const { PDFName, PDFArray, PDFDict, PDFNull } = PDFLib;
                 const key = PDFName.of;
@@ -227,7 +275,7 @@ Object.assign(app, {
                     name: payload.document?.name || 'documento.pdf',
                     currentIndex: payload.document?.currentIndex || 0,
                     pages: (payload.pages || []).map(page => JSON.parse(JSON.stringify(page))),
-                    sources
+                    sources, omitAttachments: !!options.omitAttachments
                 };
                 const compressionLevel = compression === 'lossless' ? 'fast' : compression;
                 const bytes = await this.savePDFInternal(false, null, compressionLevel !== 'none', true, compressionLevel, documentSnapshot);
@@ -346,9 +394,9 @@ Object.assign(app, {
                             docName: fileName,
                             token: token,
                             sourcesBuffers: { ['src_' + Date.now()]: buffer },
-                            pages: []
+                            pages: [], mime: file.type
                         };
-                        await this._saveTransferPayload(token, payload);
+                        if (await this._saveTransferPayload(token, payload) === false && !window.aliothChannel) throw new Error('TRANSFER_UNAVAILABLE');
                         const url = 'BASE.html?transferToken=' + encodeURIComponent(token);
                         window.open(url, '_blank');
                         return;
@@ -440,7 +488,9 @@ Object.assign(app, {
                     doc.originalPath = file._aliothOriginalPath || resolvedOriginPath;
                     doc.filePath = resolvedOriginPath;
                     await this.applyDefaultDocumentZoom?.(doc, pdf);
-                    await this.setDocumentBaseline(doc.id);
+                    this.saveState?.(doc.id, { initial: true });
+                    const baseline = await this.setDocumentBaseline(doc.id);
+                    if (baseline) this.ensureDocumentState(doc).savedRevision = baseline.revision;
                     const firstPage = this.prepareOpeningPage?.(doc).catch(error => console.warn('PDF preview unavailable:', error));
                     if (resolvedOriginPath && typeof this.bindOpenedFilePath === 'function') {
                         try {
@@ -454,10 +504,7 @@ Object.assign(app, {
                     if (!this.docs.includes(doc)) return;
                     this.switchTab(doc.id);
 
-                    // Diferir operaciones pesadas para no bloquear la primera renderización
-                    setTimeout(() => {
-                        if (this.docs.includes(doc)) this.saveState(doc.id);
-                    }, 0);
+
 
                     // Guardar en recientes de forma asíncrona sin bloquear UI
                     this.addToRecentDocs(fileName, '', buffer).catch(e => console.warn('Recents error:', e));
@@ -900,33 +947,29 @@ Object.assign(app, {
                 this.renderSidebar();
             },
 
+            _selectSnapshotPages: function (snapshot, indices) {
+                const data = snapshot.payload;
+                const remap = n => indices.indexOf(Number(n) - 1) + 1;
+                data.pages = indices.map(i => data.pages[i]);
+                const ids = new Set(data.pages.map(page => page.sourceId));
+                data.sources = data.sources.filter(s => ids.has(s.sourceId));
+                data.document.currentIndex = Math.max(0, indices.indexOf(data.document.currentIndex));
+                for (const page of data.pages) for (const obj of page.objects || []) {
+                    if (obj.linkType === 'internal') obj.internalPage = remap(obj.internalPage);
+                    if (obj.isIndexLink) obj.linkTarget = remap(Number(obj.linkTarget) + 1) - 1;
+                    if (obj.actionLink?.type === 'internal') obj.actionLink.internalPage = remap(obj.actionLink.internalPage);
+                }
+            },
+
             extractPage: async function () {
                 const doc = this.getDoc(); if (!doc) return;
                 let targets = this.multiSelection.size > 0 ? Array.from(this.multiSelection).sort((a, b) => a - b) : [doc.currentIndex];
                 this.toggleLoader(true);
                 try {
-                    const out = await PDFLib.PDFDocument.create();
-                    for (const idx of targets) {
-                        const p = doc.pages[idx];
-                        const srcDoc = await PDFLib.PDFDocument.load(doc.sources[p.sourceId].buffer, { ignoreEncryption: true });
-                        const [cp] = await out.copyPages(srcDoc, [p.pageIndex]);
-                        // FIX: Flip desde el centro de la página
-                        const pageWidth = cp.getWidth();
-                        const pageHeight = cp.getHeight();
-                        if (p.flipH) {
-                            cp.translateContent(pageWidth / 2, 0);
-                            cp.scaleContent(-1, 1);
-                            cp.translateContent(-pageWidth / 2, 0);
-                        }
-                        if (p.flipV) {
-                            cp.translateContent(0, pageHeight / 2);
-                            cp.scaleContent(1, -1);
-                            cp.translateContent(0, -pageHeight / 2);
-                        }
-                        cp.setRotation(PDFLib.degrees((cp.getRotation().angle + p.rotation) % 360));
-                        out.addPage(cp);
-                    }
-                    const pdfBytes = await out.save();
+                    const snapshot = await this.captureDocumentSnapshot(doc.id);
+                    this._selectSnapshotPages(snapshot, targets);
+                    const encryption = this.resolveNativeSaveEncryption?.(doc);
+                    const { bytes: pdfBytes } = await this.prepareDocumentPdf(snapshot, { encryption, omitAttachments: true });
                     saveAs(new Blob([pdfBytes], { type: 'application/pdf' }), `extraido_${doc.name}`);
                 } catch (e) { console.error(e); alert("Error al extraer: " + e.message); }
                 this.toggleLoader(false);
@@ -1186,11 +1229,11 @@ Object.assign(app, {
                     const importedNativeFieldRefs = new Set();
                     const copiedPages = [];
 
-                    let _docPageIdx = 0;
+
                     for (const p of pagesToProcess) {
-                        const _currentDocPageIdx = _docPageIdx++;
+
                         const src = doc.sources[p.sourceId];
-                        const generatedIndex = p.sourceId === 'generated-index' && !src?.buffer;
+                        const generatedIndex = p._blank || (p.sourceId === 'generated-index' && !src?.buffer);
                         let pageAlreadyAdded = false;
                         let cp;
                         if (generatedIndex) {
@@ -1214,7 +1257,7 @@ Object.assign(app, {
 
                             [cp] = await out.copyPages(srcDoc, [p.pageIndex]);
                             out.addPage(cp);
-                            copiedPages.push({ source: srcDoc.getPage(p.pageIndex), page: cp });
+                            copiedPages.push({ source: srcDoc.getPage(p.pageIndex), page: cp, record: p });
                             pageAlreadyAdded = true;
                             this._importNativeFormFieldsFromPage(out, cp, importedNativeFieldRefs);
                         }
@@ -1249,7 +1292,7 @@ Object.assign(app, {
                         p._pdfW = pageWidth; p._pdfH = pageHeight;
 
                         // Rotación de página base
-                        const totalRotation = (currentRotationAngle + p.rotation) % 360;
+                        const totalRotation = (currentRotationAngle + (p.rotation || 0)) % 360;
                         cp.setRotation(PDFLib.degrees(totalRotation));
 
                         // Espejo de página - FIX: Flip desde el centro
@@ -1264,64 +1307,7 @@ Object.assign(app, {
                             cp.translateContent(0, -pageHeight / 2);
                         }
 
-                        // ── Handle Native Comments Modifications (PDF-Lib Fallback) ──
-                        // If Python (PyMuPDF) is not available, we try to update colors/text via PDF-Lib
-                        if (!PythonManager.isLoaded && doc.modifiedNativeComments && doc.modifiedNativeComments[_currentDocPageIdx]) {
-                            try {
-                                const mods = doc.modifiedNativeComments[_currentDocPageIdx];
-                                const annots = cp.node.get(PDFLib.PDFName.of('Annots'));
-                                if (annots instanceof PDFLib.PDFArray) {
-                                    // Build lookup of annotation contents for content-based matching
-                                    const annotEntries = [];
-                                    for (let i = 0; i < annots.size(); i++) {
-                                        const annotRef = annots.get(i);
-                                        const annot = out.context.lookup(annotRef);
-                                        if (!annot) continue;
-                                        const refStr = annotRef.toString();
-                                        const xref = refStr.replace(/[() R]/g, '').split(' ')[0];
-                                        const contentsRaw = annot.get(PDFLib.PDFName.of('Contents'));
-                                        const contentsStr = contentsRaw ? contentsRaw.decodeText?.() || contentsRaw.value || '' : '';
-                                        annotEntries.push({ annot, xref, contents: contentsStr });
-                                    }
-                                    // For each modification, try to find matching annotation
-                                    for (const [modKey, mod] of Object.entries(mods)) {
-                                        if (!mod) continue;
-                                        // Try xref match first
-                                        let entry = annotEntries.find(e => e.xref === modKey || (e.xref + 'R') === modKey || modKey === (e.xref + 'R'));
-                                        // Fallback: content match
-                                        if (!entry && mod.text) {
-                                            const modText = (mod.text || '').trim();
-                                            entry = annotEntries.find(e => e.contents.trim() === modText || e.contents.includes(modText) || modText.includes(e.contents.trim()));
-                                        }
-                                        const annot = entry?.annot;
-                                        if (annot && mod) {
-                                            if (mod.color) {
-                                                const c = hexToRgb(mod.color);
-                                                annot.set(PDFLib.PDFName.of('C'), out.context.obj([c.red, c.green, c.blue]));
-                                            }
-                                            if (mod.text || mod.reactions) {
-                                                let fullText = mod.text || annot.getContents() || '';
-                                                if (mod.reactions && Object.keys(mod.reactions).length > 0) {
-                                                    fullText += '\n\nReacciones: ' + Object.entries(mod.reactions).map(([e, n]) => `${e} ${n}`).join(', ');
-                                                }
-                                                if (mod.replies && mod.replies.length > 0) {
-                                                    fullText += '\n\n— Respuestas —\n' + mod.replies.map(r => {
-                                                        let rt = `${r.author}: ${r.text}`;
-                                                        if (r.reactions && Object.keys(r.reactions).length > 0) {
-                                                            rt += ' [' + Object.entries(r.reactions).map(([e, n]) => `${e} ${n}`).join(', ') + ']';
-                                                        }
-                                                        return rt;
-                                                    }).join('\n');
-                                                }
-                                                annot.set(PDFLib.PDFName.of('Contents'), PDFLib.PDFString.of(fullText));
-                                            }
-                                            if (mod.author) annot.set(PDFLib.PDFName.of('T'), PDFLib.PDFString.of(mod.author));
-                                            if (mod.resolved) annot.set(PDFLib.PDFName.of('F'), PDFLib.PDFNumber.of(2)); // Hidden flag
-                                        }
-                                    }
-                                }
-                            } catch (e) { console.warn("PDF-Lib native update failed", e); }
-                        }
+
 
                         // Dibujar objetos
                         for (const o of p.objects) {
@@ -2431,39 +2417,7 @@ Object.assign(app, {
                                 });
 
                                 // ✅ NUEVO: Crear anotación según tipo de vínculo
-                                if (o.linkType === 'internal' && o.internalPage) {
-                                    // Vínculo interno - usar GoTo action
-                                    const targetPageIndex = o.internalPage - 1;
-                                    if (targetPageIndex >= 0 && targetPageIndex < out.getPages().length) {
-                                        const targetPdfPage = out.getPages()[targetPageIndex];
-
-                                        // Crear destino (Destination)
-                                        const destArray = out.context.obj([
-                                            targetPdfPage.ref,
-                                            PDFLib.PDFName.of('XYZ'),
-                                            null, // x position (null = no change)
-                                            null, // y position (null = no change)
-                                            null  // zoom (null = no change)
-                                        ]);
-
-                                        // Crear anotación de link interno
-                                        const linkAnnotation = out.context.obj({});
-                                        linkAnnotation.set(PDFLib.PDFName.of('Type'), PDFLib.PDFName.of('Annot'));
-                                        linkAnnotation.set(PDFLib.PDFName.of('Subtype'), PDFLib.PDFName.of('Link'));
-                                        linkAnnotation.set(PDFLib.PDFName.of('Rect'), out.context.obj([pdfX, pdfY, pdfX + objW, pdfY + objH]));
-                                        linkAnnotation.set(PDFLib.PDFName.of('Border'), out.context.obj([0, 0, 0]));
-                                        linkAnnotation.set(PDFLib.PDFName.of('Dest'), destArray);
-
-                                        // Add annotation to page
-                                        const annotRef = out.context.register(linkAnnotation);
-                                        const annots = cp.node.get(PDFLib.PDFName.of('Annots'));
-                                        if (annots) {
-                                            annots.push(annotRef);
-                                        } else {
-                                            cp.node.set(PDFLib.PDFName.of('Annots'), out.context.obj([annotRef]));
-                                        }
-                                    }
-                                } else {
+                                if (o.linkType !== 'internal' && o.url) {
                                     // Vínculo externo - usar URI action
                                     const actionDict = out.context.obj({});
                                     actionDict.set(PDFLib.PDFName.of('Type'), PDFLib.PDFName.of('Action'));
@@ -2479,7 +2433,7 @@ Object.assign(app, {
 
                                     // Add annotation to page
                                     const annotRef = out.context.register(linkAnnotation);
-                                    const annots = cp.node.get(PDFLib.PDFName.of('Annots'));
+                                    const annots = cp.node.Annots();
                                     if (annots) {
                                         annots.push(annotRef);
                                     } else {
@@ -3078,6 +3032,7 @@ Object.assign(app, {
                     }
 
                     this._restoreCopiedLinkTargets(out, copiedPages);
+                    this._applyNativeCommentEdits(out, copiedPages);
 
                     // Add transparent PDF link annotations after every output page exists.
                     // This preserves each object's appearance and supports forward page links.
@@ -3086,7 +3041,9 @@ Object.assign(app, {
                         if (!cp) return;
                         const pageHeight = cp.getHeight();
                         (p.objects || []).forEach(o => {
-                            const action = o.actionLink;
+                            const action = o.actionLink || (o.isIndexLink
+                                ? { type: 'internal', internalPage: Number(o.linkTarget) + 1 }
+                                : o.type === 'link' && o.linkType === 'internal' ? { type: 'internal', internalPage: o.internalPage } : null);
                             if (!action || !o.width || !o.height) return;
                             const x = Number(o.x || 0);
                             const y = pageHeight - Number(o.y || 0) - Number(o.height || 0);
@@ -3109,7 +3066,7 @@ Object.assign(app, {
                                 annotation.set(PDFLib.PDFName.of('A'), uri);
                             } else return;
                             const ref = out.context.register(annotation);
-                            const annots = cp.node.get(PDFLib.PDFName.of('Annots'));
+                            const annots = cp.node.Annots();
                             if (annots) annots.push(ref);
                             else cp.node.set(PDFLib.PDFName.of('Annots'), out.context.obj([ref]));
                         });
@@ -3299,7 +3256,7 @@ base64.b64encode(out.getvalue()).decode('ascii')
                             const uint8 = new Uint8Array(_annotSafe);
                             PythonManager.pyodide.globals.set('_annot_pdf', uint8);
                             PythonManager.pyodide.globals.set('_annot_comments_json', JSON.stringify(_commentData));
-                            PythonManager.pyodide.globals.set('_annot_native_mods_json', JSON.stringify(doc.modifiedNativeComments || {}));
+
                             PythonManager.pyodide.globals.set('_annot_bookmarks_json', JSON.stringify(_bmData));
 
                             const result = await PythonManager.pyodide.runPythonAsync(`
@@ -3313,80 +3270,11 @@ def hex_to_rgb01(h):
 
 pdf_bytes = bytes(_annot_pdf)
 comment_data = json.loads(_annot_comments_json)
-native_mods = json.loads(_annot_native_mods_json)
+
 bookmark_data = json.loads(_annot_bookmarks_json)
 
 doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
-# ── Update Existing Native Annotations ──
-# Strategy: Match by content/author instead of xref (xrefs change after PDF-Lib copy)
-for pno_str, mods in native_mods.items():
-    pno = int(pno_str)
-    if pno >= len(doc): continue
-    page = doc[pno]
-    annot_list = list(page.annots()) if page.annots() else []
-    for mod_key, mod in mods.items():
-        if not mod:
-            continue
-        # Try to find matching annotation: first by xref, then by content match
-        matched_annot = None
-        for annot in annot_list:
-            xref_str = str(annot.xref)
-            if xref_str == mod_key or (xref_str + 'R') == mod_key or mod_key == (xref_str + 'R'):
-                matched_annot = annot
-                break
-        # Fallback: match by original text content (more reliable after PDF-Lib copy)
-        if not matched_annot and mod.get('text'):
-            mod_text = (mod.get('text') or '').strip()
-            if mod_text:
-                for annot in annot_list:
-                    try:
-                        annot_content = (annot.info.get('content') or '').strip()
-                        if annot_content and (annot_content == mod_text or mod_text in annot_content or annot_content in mod_text):
-                            matched_annot = annot
-                            break
-                    except: pass
-        # Fallback: match by author name
-        if not matched_annot and mod.get('author'):
-            for annot in annot_list:
-                try:
-                    annot_author = (annot.info.get('title') or '').strip()
-                    if annot_author and annot_author == mod.get('author','').strip():
-                        matched_annot = annot
-                        break
-                except: pass
-        if matched_annot:
-            annot = matched_annot
-            if 'text' in mod or 'reactions' in mod or 'replies' in mod:
-                content = mod.get('text') or annot.info.get('content') or ''
-                # Store structured data (replies + reactions) as JSON in subject field
-                structured = {}
-                if mod.get('replies'):
-                    structured['r'] = mod['replies']
-                if mod.get('reactions') and len(mod['reactions']) > 0:
-                    structured['rx'] = mod['reactions']
-                if structured:
-                    annot.set_info(content=content, subject=json.dumps(structured, ensure_ascii=False))
-                else:
-                    annot.set_info(content=content)
-            if 'author' in mod:
-                annot.set_info(title=mod['author'])
-            if 'color' in mod:
-                try:
-                    col = hex_to_rgb01(mod['color'])
-                    annot.set_colors(stroke=col, fill=col)
-                except: pass
-            if mod.get('resolved'):
-                annot.set_flags(fitz.PDF_ANNOT_IS_HIDDEN)
-            else:
-                flags = annot.flags
-                if flags & fitz.PDF_ANNOT_IS_HIDDEN:
-                    annot.set_flags(flags & ~fitz.PDF_ANNOT_IS_HIDDEN)
-            annot.update()
-
-# ── New comments are now handled by PDF-Lib directly for compatibility ──
-
-# ── Bookmarks as PDF Outlines ──
 if bookmark_data:
     try:
         toc = []
@@ -3424,7 +3312,7 @@ base64.b64encode(out2.getvalue()).decode('ascii')
                     // 🐍 COPY EMBEDDED FILES (adjuntos) from source buffers to output PDF
                     const _attachSrcIds = [...new Set(pagesToProcess.map(p => p.sourceId))];
                     const _attachSources = _attachSrcIds.map(id => doc.sources[id]).filter(s => s && s.buffer);
-                    if (_attachSources.length > 0) {
+                    if (!doc.omitAttachments && _attachSources.length > 0) {
                         try {
                             await PythonManager.init();
                             document.getElementById('loader-msg').innerText = "Copiando archivos adjuntos...";
@@ -3833,6 +3721,8 @@ base64.b64encode(buf.getvalue()).decode("ascii")
 
             _showNativeSaveError: function (error, fallbackPrefix = 'Error al guardar') {
                 const protectionErrors = {
+                    SAVE_TARGET_CHANGED: 'El archivo cambió desde que lo abriste. Usa Guardar como para revisar una copia.',
+                    ANNOTATION_NOT_FOUND: 'No se encontró el comentario original. El archivo se conserva sin cambios.',
                     SAVE_PROTECTION_PASSWORD_REQUIRED: 'Introduce la contraseña en Guardar como para mantener la protección del PDF.',
                     SAVE_PROTECTION_OWNER_REQUIRED: 'Usa una contraseña de propietario distinta para aplicar las restricciones.',
                     SAVE_PROTECTION_PASSWORD_INVALID: 'Usa contraseñas de hasta 127 bytes y sin caracteres nulos.',
@@ -5202,6 +5092,40 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                 cvs.style.height = 'auto';
             },
 
+            _printPageCanvas: async function (doc, idx, scale, includeAnnotations) {
+                const p = doc.pages[idx];
+                const src = doc.sources[p.sourceId];
+                const edited = p._blank || p.sourceId === 'generated-index' || p.flipH || p.flipV ||
+                    Object.keys(p.hiddenNativeAnnotIds || {}).length || Object.keys(p.modifiedNativeComments || {}).length ||
+                    Object.keys(p.nativeFormValues || {}).length || (includeAnnotations && p.objects?.length);
+                let task;
+                try {
+                    let page;
+                    if (edited) {
+                        const record = JSON.parse(JSON.stringify(p));
+                        if (!includeAnnotations && p.sourceId !== 'generated-index') record.objects = [];
+                        const pageDoc = { id: doc.id, name: doc.name, pages: [record], currentIndex: 0,
+                            sources: { [p.sourceId]: src }, omitAttachments: true };
+                        const bytes = await this.savePDFInternal(false, null, false, true, 'none', pageDoc);
+                        if (!bytes?.byteLength) throw new Error('PRINT_PAGE_UNAVAILABLE');
+                        task = pdfjsLib.getDocument({ data: bytes, stopAtErrors: true });
+                        page = await (await task.promise).getPage(1);
+                    } else {
+                        if (!src.doc) src.doc = await pdfjsLib.getDocument({ data: src.buffer.slice(0), password: src.password }).promise;
+                        page = await src.doc.getPage(p.pageIndex + 1);
+                    }
+                    const vp = page.getViewport({ scale, rotation: ((page.rotate || 0) + (edited ? 0 : p.rotation || 0)) % 360 });
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.ceil(vp.width);
+                    canvas.height = Math.ceil(vp.height);
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#fff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+                    return canvas;
+                } finally { await task?.destroy?.(); }
+            },
+
             _printPreview: async function () {
                 const token = this._printPreviewToken = (this._printPreviewToken || 0) + 1;
                 const doc = this.getDoc();
@@ -5222,35 +5146,9 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                 const gray   = document.getElementById('_pr_gray')?.checked;
                 const annots = document.getElementById('_pr_annots')?.checked;
 
-                const p = doc.pages[pageIdx];
-                const src = doc.sources[p.sourceId];
                 try {
-                    if (!src.doc) src.doc = await pdfjsLib.getDocument({ data: src.buffer.slice(0) }).promise;
-                    const pdfPage = await src.doc.getPage(p.pageIndex + 1);
-                    const vp = pdfPage.getViewport({ scale: 1.5, rotation: p.rotation||0 });
-                    const sourceCanvas = document.createElement('canvas');
-                    sourceCanvas.width = vp.width; sourceCanvas.height = vp.height;
+                    const sourceCanvas = await this._printPageCanvas(doc, pageIdx, 1.5, annots);
                     const ctx = sourceCanvas.getContext('2d');
-                    ctx.fillStyle = '#fff';
-                    ctx.fillRect(0,0,sourceCanvas.width,sourceCanvas.height);
-                    await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
-
-                    if (annots && p.objects) {
-                        const scale = 1.5;
-                        for (const obj of p.objects) {
-                            if (obj.type==='image' && obj.src) {
-                                try {
-                                    const img = await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=obj.src;});
-                                    ctx.save();
-                                    ctx.globalAlpha = obj.opacity!==undefined?(obj.opacity>1?obj.opacity/100:obj.opacity):1;
-                                    ctx.translate((obj.x+obj.width/2)*scale,(obj.y+obj.height/2)*scale);
-                                    if(obj.rotation) ctx.rotate(obj.rotation*Math.PI/180);
-                                    ctx.drawImage(img,-obj.width/2*scale,-obj.height/2*scale,obj.width*scale,obj.height*scale);
-                                    ctx.restore();
-                                } catch(e){}
-                            }
-                        }
-                    }
 
                     // Escala de grises en vista previa
                     if (gray) {
@@ -5268,12 +5166,8 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                     const orient = document.getElementById('_pr_orient')?.value || 'portrait';
                     let landscape = orient === 'landscape';
                     if (orient === 'auto') {
-                        const first = doc.pages[indices[0]];
-                        const firstSource = doc.sources[first.sourceId];
-                        if (!firstSource.doc) firstSource.doc = await pdfjsLib.getDocument({ data: firstSource.buffer.slice(0) }).promise;
-                        const firstPage = await firstSource.doc.getPage(first.pageIndex + 1);
-                        const firstViewport = firstPage.getViewport({ scale: 1, rotation: first.rotation || 0 });
-                        landscape = firstViewport.width > firstViewport.height;
+                        const first = pageIdx === indices[0] ? sourceCanvas : await this._printPageCanvas(doc, indices[0], 0.25, annots);
+                        landscape = first.width > first.height;
                     }
                     if (landscape) [width, height] = [height, width];
                     const pixelsPerMm = 108 / 25.4;
@@ -5336,42 +5230,14 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                 this.showToast('🖨️ Preparando impresión...');
 
                 const canvases = [];
+                const revision = doc.documentState?.revision;
+                const pages = doc.pages.slice();
                 for (const idx of pageIndices) {
-                    const p = doc.pages[idx];
-                    const src = doc.sources[p.sourceId];
                     try {
-                        if (!src.doc) src.doc = await pdfjsLib.getDocument({ data: src.buffer.slice(0) }).promise;
-                        const pdfPage = await src.doc.getPage(p.pageIndex + 1);
-                        const scale = 2.0;
-                        const vp = pdfPage.getViewport({ scale, rotation: p.rotation || 0 });
-                        const cvs = document.createElement('canvas');
-                        cvs.width = vp.width; cvs.height = vp.height;
+                        const cvs = await this._printPageCanvas(doc, idx, 2, inclAnnot);
                         const ctx = cvs.getContext('2d');
-                        await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
-
-                        if (inclAnnot && p.objects && p.objects.length) {
-                            for (const obj of p.objects) {
-                                if (obj.type === 'image' && obj.src) {
-                                    try {
-                                        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = obj.src; });
-                                        ctx.save();
-                                        ctx.globalAlpha = obj.opacity !== undefined ? (obj.opacity > 1 ? obj.opacity/100 : obj.opacity) : 1;
-                                        const sharpness = obj.filters?.sharpness && this.getImageSharpnessFilter(obj.filters.sharpness);
-                                        if (sharpness) ctx.filter = sharpness;
-                                        ctx.translate((obj.x + obj.width/2) * scale, (obj.y + obj.height/2) * scale);
-                                        if (obj.rotation) ctx.rotate(obj.rotation * Math.PI / 180);
-                                        ctx.drawImage(img, -obj.width/2 * scale, -obj.height/2 * scale, obj.width * scale, obj.height * scale);
-                                        ctx.restore();
-                                    } catch(e) {}
-                                } else if (obj.type === 'text') {
-                                    ctx.save();
-                                    ctx.font = (obj.bold?'bold ':'')+' '+(obj.italic?'italic ':'')+' '+((obj.fontSize||12)*scale)+'px '+(obj.fontFamily||'Arial');
-                                    ctx.fillStyle = obj.color || '#000';
-                                    ctx.globalAlpha = obj.opacity !== undefined ? (obj.opacity > 1 ? obj.opacity/100 : obj.opacity) : 1;
-                                    ctx.fillText(obj.text || '', obj.x * scale, (obj.y + (obj.fontSize||12)) * scale);
-                                    ctx.restore();
-                                }
-                            }
+                        if (doc.pages[idx] !== pages[idx] || revision !== doc.documentState?.revision || this.getDoc() !== doc) {
+                            throw new Error('El documento cambió');
                         }
 
                         // Escala de grises
@@ -5382,9 +5248,13 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                             ctx.putImageData(imgData,0,0);
                         }
 
-                        canvases.push({ cvs, w: vp.width, h: vp.height });
-                    } catch(e) {
-                        console.error('Print render error page', idx, e);
+                        const data = cvs.toDataURL('image/jpeg', 0.95);
+                        if (!data.startsWith('data:image/jpeg;base64,') || data.length < 25) throw new Error('PRINT_ENCODE_FAILED');
+                        canvases.push({ data, w: cvs.width, h: cvs.height });
+                        } catch(e) {
+                            console.error('Print render error page', idx, e);
+                            this.showToast('Impresión cancelada en la página ' + (idx + 1) + '. No se enviaron páginas.');
+                            return;
                     }
                 }
 
@@ -5395,7 +5265,7 @@ base64.b64encode(buf.getvalue()).decode("ascii")
                     : orient;
                 const requestBody = JSON.stringify({
                     printer,
-                    pages: canvases.map(({ cvs }) => cvs.toDataURL('image/jpeg', 0.95)),
+                    pages: canvases.map(({ data }) => data),
                     layout: {
                         paper,
                         orientation,

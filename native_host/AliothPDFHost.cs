@@ -1358,7 +1358,9 @@ if (window.top === window && location.origin === 'http://alioth.localhost' && !w
         let ok = true;
         try {
             if (window.app) {
-                await app.flushDocumentEdits?.(app.activeDocId);
+                await app.waitForDocumentOperations?.();
+                for (const doc of app.docs || []) await app.flushDocumentEdits?.(doc.id, {blur: doc.id === app.activeDocId});
+                await app.waitForDocumentOperations?.();
                 if (app.db) ok = await app.saveSession();
                 if (ok !== false) await app.releaseClosedTabs?.();
             }

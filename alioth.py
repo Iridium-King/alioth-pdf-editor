@@ -74,6 +74,14 @@ def _mcp_main(args):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if getattr(sys, 'frozen', False) and sys.platform == 'win32':
+        if args[:1] == ['--apply-editor-update']:
+            from _update_files import run_swap
+            return run_swap(args[1:], app_version())
+        if not args and Path(sys.executable).with_suffix('.restore.json').is_file():
+            from _update_files import recover_backup
+            if recover_backup(app_version()):
+                return 0
     if not args or args[0] in {"gui", "--launch-browser"} or args[0].lower().endswith(".pdf"):
         return _launch_gui(args[1:] if args[:1] == ["gui"] else args)
     if args[0] in {"--mcp", "--cli"}:

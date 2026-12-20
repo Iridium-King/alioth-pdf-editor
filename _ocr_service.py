@@ -154,10 +154,13 @@ def resolve_windows_ocr_language(requested_lang, available_langs):
 
 
 def page_has_native_text(page, min_words=3):
-    """Devuelve True si la página tiene >= min_words palabras visibles (excluye capa OCR alpha==0)."""
+    """Solo omitir páginas de texto sin una región de imagen significativa."""
     count = 0
     try:
-        td = page.get_text("dict")
+        td = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+        image_area = sum(fitz.Rect(image["bbox"]).get_area() for image in page.get_image_info())
+        if image_area >= page.rect.get_area() * 0.05:
+            return False
     except Exception:
         return False
     for block in td.get("blocks", []):
@@ -290,6 +293,14 @@ def _sample_word_ink_hex(pil_img, px0, py0, pw, ph):
     return _analyze_word_ink(pil_img, px0, py0, pw, ph).get("color", "#000000")
 
 
+def _mask_existing_words(page, pix, dpi):
+    scale = fitz.Matrix(dpi / 72, dpi / 72)
+    for word in page.get_text('words'):
+        box = (fitz.Rect(word[:4]) * page.rotation_matrix * scale).irect & pix.irect
+        if not box.is_empty:
+            pix.set_rect(box, (255, 255, 255))
+
+
 def ocr_pages_windows(pdf_bytes, page_indices=None, lang="es", dpi=300, skip_digital=True):
     """Ejecuta Windows.Media.Ocr en un único subproceso PowerShell por lote sobre páginas PDF."""
     langs = list_windows_ocr_languages()
@@ -342,6 +353,8 @@ def ocr_pages_windows(pdf_bytes, page_indices=None, lang="es", dpi=300, skip_dig
                 max_side_pt = max(1.0, page.rect.width, page.rect.height)
                 eff_dpi = min(dpi, max(72, int(3600.0 * 72.0 / max_side_pt)))
                 pix = page.get_pixmap(dpi=eff_dpi, colorspace=fitz.csRGB, alpha=False)
+                if skip_digital:
+                    _mask_existing_words(page, pix, eff_dpi)
                 png_path = os.path.join(tmpdir, f"page_{pno}.png")
                 pix.save(png_path)
                 jobs.append({

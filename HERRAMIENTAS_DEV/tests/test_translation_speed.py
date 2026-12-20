@@ -54,7 +54,8 @@ class TranslationModelTests(unittest.TestCase):
         self.assertEqual(captured[0]['max_completion_tokens'], 4096)
         self.assertNotIn('reasoning_effort', captured[1])
         self.assertNotIn('max_completion_tokens', captured[1])
-        self.assertEqual(captured[1]['messages'], [{'role': 'user', 'content': 'Pregunta'}])
+        self.assertEqual(captured[1]['messages'], [
+            {'role': 'system', 'content': proxy.CHAT_INSTRUCTIONS}, {'role': 'user', 'content': 'Pregunta'}])
 
     def test_catalogue_refresh_is_background_and_key_specific(self):
         started = threading.Event()

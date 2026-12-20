@@ -620,6 +620,7 @@ Object.assign(app, {
                     const isDirty = typeof this.isDocumentDirty === 'function' ? this.isDocumentDirty(d.id) : !!d.isDirty;
                     const dirtyDot = isDirty ? '<span class="doc-tab-dirty" title="Cambios sin guardar">●</span>' : '';
                     el.innerHTML = `${dirtyDot}<span class="doc-tab-name"></span><span class="doc-tab-close" onclick="app.closeTab('${d.id}',event, false)">✕</span>`;
+                    el.dataset.docId = d.id;
                     el.querySelector('.doc-tab-name').textContent = d.name;
                     el.title = d.name; // Tooltip con nombre completo
                     if (this._translationReviewMinimized && this._translationReviewDocId === d.id) {
@@ -701,19 +702,9 @@ Object.assign(app, {
                         this._activeDraggedTabDocId = d.id;
                         this._tabTransferCompleted = false;
 
-                        const sourcesBuffers = {};
-                        for (const [srcId, src] of Object.entries(d.sources)) {
-                            if (src && src.buffer) sourcesBuffers[srcId] = src.buffer;
-                        }
-                        const payload = {
-                            type: 'tab_transfer',
-                            token: token,
-                            docId: d.id,
-                            name: d.name,
-                            pages: JSON.parse(JSON.stringify(d.pages)),
-                            sourcesBuffers: sourcesBuffers,
-                            sourceWindowId: window.__aliothWindowId
-                        };
+                        const snapshot = this.snapshotDocument(d, false);
+                        const payload = this._tabTransferPayload(d, token, snapshot);
+                        this._draggedState = { revision: snapshot.revision, lifecycleEpoch: snapshot.lifecycleEpoch };
                         this._saveTransferPayload(token, payload);
 
                         e.dataTransfer.setData('text/plain', 'alioth-tab:' + token);
@@ -804,11 +795,10 @@ Object.assign(app, {
                         if (tabToken && tabToken.startsWith('tab_')) {
                             const payload = await this._fetchTransferPayload(tabToken);
                             if (payload && payload.pages && payload.pages.length) {
-                                if (window.aliothChannel) {
-                                    window.aliothChannel.postMessage({ type: 'tab_transfer_ack', token: tabToken });
-                                }
                                 const targetIdx = isLeft ? docIndex : docIndex + 1;
-                                await this.loadDetachedDocument(payload, targetIdx);
+                                if (await this.loadDetachedDocument(payload, targetIdx)) {
+                                    window.aliothChannel?.postMessage({ type: 'tab_transfer_ack', token: tabToken });
+                                }
                                 return;
                             }
                         }
@@ -896,8 +886,9 @@ Object.assign(app, {
                                 this._activeDraggedTabDocId = null;
                                 return;
                             }
-                            if (window.aliothChannel) window.aliothChannel.postMessage({ type: 'tab_transfer_ack', token: rawToken });
-                            await this.loadDetachedDocument(payload);
+                            if (await this.loadDetachedDocument(payload)) {
+                                window.aliothChannel?.postMessage({ type: 'tab_transfer_ack', token: rawToken });
+                            }
                             return;
                         }
                     }
@@ -943,8 +934,9 @@ Object.assign(app, {
                                     app._activeDraggedTabDocId = null;
                                     return;
                                 }
-                                if (window.aliothChannel) window.aliothChannel.postMessage({ type: 'tab_transfer_ack', token: rawToken });
-                                await app.loadDetachedDocument(payload);
+                                if (await app.loadDetachedDocument(payload)) {
+                                    window.aliothChannel?.postMessage({ type: 'tab_transfer_ack', token: rawToken });
+                                }
                                 return;
                             }
                         }
@@ -994,8 +986,9 @@ Object.assign(app, {
                                 this._activeDraggedTabDocId = null;
                                 return;
                             }
-                            if (window.aliothChannel) window.aliothChannel.postMessage({ type: 'tab_transfer_ack', token: rawToken });
-                            await this.loadDetachedDocument(payload);
+                            if (await this.loadDetachedDocument(payload)) {
+                                window.aliothChannel?.postMessage({ type: 'tab_transfer_ack', token: rawToken });
+                            }
                             return;
                         }
                     }
@@ -1314,6 +1307,7 @@ Object.assign(app, {
                 }
 
                 // NUEVO: Manejar páginas con canvas pre-generado (como páginas de índice)
+                if (pData.sourceId === 'generated-index' && !pData.canvas?.getContext) this.ensureIndexCanvas(pData);
                 if (pData.canvas) {
                     // Use panel-specific scale
                     const scale = panelState?.scale || this.currentScale;
@@ -2159,10 +2153,11 @@ Object.assign(app, {
                         const _docRef2 = this.docs.find(d => d.id === (this.splitView[panelId]?.docId || this.activeDocId));
                         const _pageIdx2 = _docRef2?.currentIndex;
                         const _annotRawId2 = String(annotation.id || '');
-                        if (_docRef2?.hiddenNativeAnnotIds?.[_pageIdx2]?.[_annotRawId2]) { section.style.display='none'; return; }
+                        if (_docRef2?.pages?.[_pageIdx2]?.hiddenNativeAnnotIds?.[_annotRawId2]) { section.style.display='none'; return; }
                         const nativeId2 = 'native_' + (annotation.id || Math.random().toString(36).substr(2,9));
                         section.id = 'cpin-' + nativeId2;
                         const fakeObj2 = { id:nativeId2, type:'comment', x:0,y:0, text:_cleanContent, author:resolvedAuthor||'Lector', color:hexColor, time:'', replies:_recoveredReplies, resolved:false, locked:false, _isNative:true, _nativeRawId:_annotRawId2, reactions:_recoveredReactions };
+                        Object.assign(fakeObj2, _docRef2?.pages?.[_pageIdx2]?.modifiedNativeComments?.[_annotRawId2]);
                         section._nativeCommentObj = fakeObj2;
                         section.addEventListener('mouseenter',()=>{ section.style.transform='scale(1.18) translateY(-2px)'; section.style.filter='drop-shadow(0 5px 12px rgba(0,0,0,0.5))'; });
                         section.addEventListener('mouseleave',()=>{ section.style.transform=''; section.style.filter='drop-shadow(0 2px 6px rgba(0,0,0,0.4))'; });
@@ -2205,7 +2200,7 @@ Object.assign(app, {
                             const _docRef = this.docs.find(d => d.id === (this.splitView[panelId]?.docId || this.activeDocId));
                             const _pageIdx = _docRef?.currentIndex;
                             const _annotRawId = String(annotation.id || '');
-                            if (_docRef?.hiddenNativeAnnotIds?.[_pageIdx]?.[_annotRawId]) {
+                            if (_docRef?.pages?.[_pageIdx]?.hiddenNativeAnnotIds?.[_annotRawId]) {
                                 section.style.display = 'none';
                                 return;
                             }
@@ -2246,6 +2241,7 @@ Object.assign(app, {
                                 _nativeRawId: _annotRawId,
                                 reactions: _recoveredReactions
                             };
+                            Object.assign(fakeObj, _docRef?.pages?.[_pageIdx]?.modifiedNativeComments?.[_annotRawId]);
                             section._nativeCommentObj = fakeObj;
                             section.style.cursor = 'help';
                             section.style.pointerEvents = 'auto';
@@ -2536,7 +2532,7 @@ Object.assign(app, {
                             const _docRef = this.docs.find(d => d.id === (this.splitView[panelId]?.docId || this.activeDocId));
                             const _pageIdx = _docRef?.currentIndex;
                             const _annotRawId = String(annotation.id || '');
-                            if (_docRef?.hiddenNativeAnnotIds?.[_pageIdx]?.[_annotRawId]) return;
+                            if (_docRef?.pages?.[_pageIdx]?.hiddenNativeAnnotIds?.[_annotRawId]) return;
 
                             const fakeObj = {
                                 id: nativeId,
@@ -2553,6 +2549,7 @@ Object.assign(app, {
                                 _nativeRawId: _annotRawId,
                                 reactions: _fbReactions
                             };
+                            Object.assign(fakeObj, _docRef?.pages?.[_pageIdx]?.modifiedNativeComments?.[_annotRawId]);
                             section._nativeCommentObj = fakeObj;
                             
                             // Hover effects
@@ -2618,7 +2615,7 @@ Object.assign(app, {
                                 const _docRef = this.docs.find(d => d.id === (this.splitView[panelId]?.docId || this.activeDocId));
                                 const _pageIdx = _docRef?.currentIndex;
                                 const _annotRawId = String(annotation.id || '');
-                                if (_docRef?.hiddenNativeAnnotIds?.[_pageIdx]?.[_annotRawId]) return;
+                                if (_docRef?.pages?.[_pageIdx]?.hiddenNativeAnnotIds?.[_annotRawId]) return;
 
                                 const nativeId = 'native_hl_' + (annotation.id || Math.random().toString(36).substr(2, 9));
                                 section.id = 'thover-' + nativeId;
@@ -2649,6 +2646,7 @@ Object.assign(app, {
                                     _nativeRawId: _annotRawId,
                                     reactions: {}
                                 };
+                                Object.assign(fakeObj, _docRef?.pages?.[_pageIdx]?.modifiedNativeComments?.[_annotRawId]);
                                 section._nativeCommentObj = fakeObj;
                                 section.style.cursor = 'help';
                                 section.style.pointerEvents = 'auto';
@@ -3268,6 +3266,7 @@ Object.assign(app, {
                 };
 
                 // NUEVO: Manejar páginas con canvas pre-generado
+                if (p.sourceId === 'generated-index' && !p.canvas?.getContext) this.ensureIndexCanvas(p);
                 if (p.canvas) {
                     const sourceWidth = p.canvas.width;
                     const sourceHeight = p.canvas.height;
@@ -6466,6 +6465,7 @@ Object.assign(app, {
                         if (!p) return;
                         const buffer = document.createElement('canvas');
                         let page = null, vp = null;
+                        if (p.sourceId === 'generated-index' && !p.canvas?.getContext) this.ensureIndexCanvas(p);
                         if (p.canvas) {
                             buffer.width = p.canvas.width * scale;
                             buffer.height = p.canvas.height * scale;

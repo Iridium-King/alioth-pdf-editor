@@ -1397,7 +1397,7 @@ invert_colors(js_data)
                 const doc = this.getDoc();
                 const page = doc && doc.pages[doc.currentIndex];
                 const src = page && doc.sources[page.sourceId];
-                if (!src || !src.buffer) { this.showToast('⚠️ Abre un PDF primero'); return; }
+                if (!src?.buffer && !Object.values(doc?.sources || {}).some(s => s.buffer)) { this.showToast('⚠️ Abre un PDF primero'); return; }
 
                 const modal = document.getElementById('apply-ocr-modal');
                 const overlay = document.getElementById('modal-overlay');

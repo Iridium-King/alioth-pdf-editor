@@ -129,13 +129,109 @@ Object.assign(window.app, {
 
     applyOcrToDocument: async function ({ scope = 'all', lang = 'es', skipDigital = true, dpi = 300, onProgress = null, returnToEdit = false } = {}) {
         const doc = this.getDoc ? this.getDoc() : null;
-        const curPage = doc && doc.pages && doc.pages[doc.currentIndex];
-        const src = curPage && doc.sources && doc.sources[curPage.sourceId];
-        if (!src || !src.buffer) {
+        const pages = scope === 'current' ? [doc?.pages?.[doc.currentIndex]] : doc?.pages || [];
+        const groups = new Map();
+        for (const page of pages) {
+            if (page && !page._blank && page.sourceId !== 'generated-index') groups.set(page.sourceId, page);
+        }
+        if (!groups.size || [...groups.keys()].some(id => !doc.sources[id]?.buffer)) {
             this.showToast?.('⚠️ Abre un PDF primero');
             return { ok: false, error: 'NO_PDF_LOADED' };
         }
+        const results = [];
+        const stats = { processed_pages: [], skipped_pages: [], words_inserted: 0 };
+        const order = doc.pages.slice();
+        const unchanged = () => order.length === doc.pages.length && order.every((p, i) => p === doc.pages[i]);
+        let applied = false;
+        this.toggleLoader?.(true, 'Preparando reconocimiento de texto...');
+        try {
+            for (const [id, page] of groups) {
+                const result = await this._prepareOcrSource(doc, page, doc.sources[id], {
+                    scope, lang, skipDigital, dpi, onProgress: (pct, msg) => onProgress?.((100 * results.length + pct) / groups.size, msg)
+                });
+                if (!result.ok) return result;
+                results.push(result);
+                for (const field of ['processed_pages', 'skipped_pages']) {
+                    order.forEach((p, i) => {
+                        if (p.sourceId === id && result.stats[field]?.includes(p.pageIndex) && pages.includes(p)) stats[field].push(i);
+                    });
+                }
+                stats.words_inserted += Number(result.stats.words_inserted || 0);
+            }
+            const usedEngine = [...new Set(results.map(r => r.engine))].join(' + ');
+            stats.engine = usedEngine;
+            stats.lang_used = results[0].stats.lang_used;
+            const wordsInserted = stats.words_inserted;
+            const changed = results.filter(r => r.modified);
+            if (!changed.length) {
+                this.showToast?.(stats.skipped_pages.length ? 'Las páginas seleccionadas ya contienen texto' : 'No se detectó texto para insertar');
+                return { ok: true, modified: false, engine: usedEngine, stats };
+            }
+            if (!unchanged() || this.getDoc() !== doc || changed.some(r => r.src.buffer !== r.sourceAtStart || doc.sources[r.curPage.sourceId] !== r.src)) {
+                throw new Error('El documento cambió durante el proceso OCR');
+            }
+            const changes = changed.map(({ curPage, beforeBuffer, outBuffer, src }) => ({
+                sourceId: curPage.sourceId, beforeBuffer, afterBuffer: outBuffer.slice(0), buffer: beforeBuffer,
+                beforeOriginalBuffer: src.originalBuffer, afterOriginalBuffer: src.originalBuffer ? outBuffer : undefined
+            }));
+            for (const { curPage, src, outBuffer, validatedDoc, loadingTask } of changed) {
+                if (src.originalBuffer) src.originalBuffer = outBuffer;
+                this.releasePdfSource?.(src);
+                src.buffer = outBuffer;
+                src.doc = validatedDoc || null;
+                if (loadingTask) src._pdfLoadingTask = loadingTask;
 
+                (doc.pages || []).filter(p => p.sourceId === curPage.sourceId).forEach(p => {
+                    this.releasePageThumbnail?.(p);
+                    delete p._bgBitmap;
+                });
+                if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+                    document.querySelectorAll('.bg-page-canvas').forEach(canvas => {
+                        const wrapper = canvas.closest?.('.page-wrapper');
+                        const ownerPanel = wrapper?.id?.startsWith('page-wrapper-secondary-') ? 'secondary' : 'primary';
+                        const ownerDocId = this.splitView?.[ownerPanel]?.docId || this.activeDocId;
+                        const ownerDoc = this.docs?.find?.(d => d.id === ownerDocId) || doc;
+                        const targetPage = ownerDoc?.pages?.[Number(wrapper?.dataset?.index)];
+                        if (ownerDoc !== doc || (targetPage && targetPage.sourceId !== curPage.sourceId)) return;
+                        canvas._renderedSessionToken = null;
+                        canvas._pendingSessionToken = null;
+                        canvas._renderRequestToken = null;
+                        try { canvas._activeRenderTask?.cancel(); } catch (_) {}
+                        canvas._activeRenderTask = null;
+                        canvas._renderPromise = null;
+                        canvas._pdfPage = null;
+                        canvas._pdfViewport = null;
+                    });
+                }
+            }
+            applied = true;
+            this.saveState?.(doc.id);
+            doc._historyBuffers ||= {};
+            doc._historyBuffers[doc.historyIndex] = changes.length === 1 ? changes[0] : { changes };
+            this.trimDocumentHistory?.(doc);
+            const report = (pct, msg) => onProgress?.(pct, msg);
+            report(98, 'Actualizando vista del documento...');
+            await this.loadPage?.(doc.currentIndex);
+            report(99, 'Actualizando miniaturas...');
+            this.renderSidebar?.();
+            this.updateUndoRedoUI?.();
+
+            const engineLabel = usedEngine === 'windows-ocr' ? 'Windows OCR' : usedEngine === 'tesseract-offline' ? 'Tesseract offline' : usedEngine;
+            const procCount = (stats.processed_pages || []).length || 1;
+            this.showToast?.(`✅ OCR aplicado (${procCount} pág., ${wordsInserted} palabras · ${engineLabel})`, 5000);
+            if (returnToEdit) {
+                this.activateRealTextEditor?.();
+            }
+            return { ok: true, modified: true, engine: usedEngine, stats };
+        } finally {
+            if (!applied) for (const r of results) {
+                try { await r.loadingTask?.destroy(); } catch (_) {}
+            }
+            this.toggleLoader?.(false);
+        }
+    },
+
+    _prepareOcrSource: async function (doc, curPage, src, { scope, lang, dpi, skipDigital, onProgress }) {
         const report = (pct, msg) => {
             try {
                 const loaderMsg = typeof document !== 'undefined' ? document.getElementById('loader-msg') : null;
@@ -163,221 +259,170 @@ Object.assign(window.app, {
         let outBuffer = null;
         let usedEngine = 'tesseract-offline';
         let stats = { processed_pages: [], skipped_pages: [], words_inserted: 0 };
-
-        this.toggleLoader?.(true, 'Preparando reconocimiento de texto...');
-        try {
-            // 1. Camino primario: Windows OCR nativo vía _proxy.py
-            const proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
-            if (proto !== 'file:' && typeof fetch === 'function') {
-                report(15, `Analizando ${targetIndices.length} página(s)...`);
-                try {
-                    const resp = await fetch('/api/pdf/ocr', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            pdfBase64: this._arrayBufferToBase64(beforeBuffer),
-                            pageIndices: targetIndices,
-                            lang,
-                            dpi,
-                            skipDigital: !!skipDigital,
-                        }),
-                    });
-                    if (resp && resp.status === 422) {
-                        const payload = await resp.json().catch(() => ({}));
-                        if (payload.error === 'PDF_HAS_SIGNATURE') {
-                            this.toggleLoader?.(false);
-                            this.showToast?.('⚠️ No se puede aplicar OCR: el PDF contiene una firma digital que se invalidaría.');
-                            return { ok: false, error: 'PDF_HAS_SIGNATURE' };
-                        }
-                        if (payload.error === 'PDF_IS_ENCRYPTED') {
-                            this.toggleLoader?.(false);
-                            this.showToast?.('⚠️ No se puede aplicar OCR: el PDF está protegido con contraseña.');
-                            return { ok: false, error: 'PDF_IS_ENCRYPTED' };
-                        }
-                    }
-                    if (resp && resp.ok) {
-                        const payload = await resp.json();
-                        if (payload && payload.ok && payload.pdfBase64) {
-                            outBuffer = this._base64ToArrayBuffer(payload.pdfBase64);
-                            stats = payload.stats || stats;
-                            usedEngine = (stats.engine || 'windows-ocr');
-                        }
-                    }
-                } catch (_) {
-                    // Fallback transparente a Tesseract.js offline
-                }
-            }
-
-            // 2. Fallback automático: Tesseract.js offline (libs/ocr-offline) + PyMuPDF
-            if (!outBuffer) {
-                const tessLang = this._mapTessLang(lang);
-                const pm = (typeof window !== 'undefined' && window.PythonManager) || (typeof PythonManager !== 'undefined' ? PythonManager : null);
-                const pagesToOcr = [];
-                const skippedPages = [];
-
-                report(10, 'Revisando páginas...');
-                for (const pIdx of targetIndices) {
-                    let isDigital = false;
-                    if (skipDigital && pm && typeof pm.extractPageText === 'function') {
-                        try {
-                            const txt = await pm.extractPageText(beforeBuffer, pIdx);
-                            const words = (txt || '').split(/\s+/).filter(w => w.length >= 3);
-                            isDigital = words.length >= 3;
-                        } catch (_) {}
-                    }
-                    if (isDigital) skippedPages.push(pIdx);
-                    else pagesToOcr.push(pIdx);
-                }
-
-                if (pagesToOcr.length === 0) {
-                    stats = { engine: 'tesseract-offline', skipped_pages: skippedPages, processed_pages: [], words_inserted: 0 };
-                    outBuffer = beforeBuffer;
-                } else {
-                    const worker = await this._getOCRWorkerForLang(tessLang, 3);
-                    const scale = 3.0;
-                    const ocrWords = [];
-                    for (let idx = 0; idx < pagesToOcr.length; idx++) {
-                        const pIdx = pagesToOcr[idx];
-                        const pctBase = 20 + Math.round((idx / pagesToOcr.length) * 60);
-                        report(pctBase, `Reconociendo texto en página ${pIdx + 1} (${idx + 1}/${pagesToOcr.length})...`);
-                        const matchingPage = doc.pages.find(p => p.sourceId === curPage.sourceId && p.pageIndex === pIdx) || {
-                            sourceId: curPage.sourceId,
-                            pageIndex: pIdx,
-                            rotation: 0,
-                        };
-                        const cvs = await this.renderPageToCanvas(matchingPage, scale);
-                        const imageData = cvs.toDataURL('image/png');
-                        const ret = await worker.recognize(imageData);
-                        const words = (ret && ret.data && ret.data.words) || [];
-                        for (const w of words) {
-                            const text = (w.text || '').trim();
-                            if (!text || !w.bbox) continue;
-                            ocrWords.push({
-                                text,
-                                bbox: [w.bbox.x0 / scale, w.bbox.y0 / scale, w.bbox.x1 / scale, w.bbox.y1 / scale],
-                                page: pIdx,
-                                fontsize: Math.max(4, ((w.bbox.y1 - w.bbox.y0) / scale) * 0.85),
-                            });
-                        }
-                    }
-
-                    stats = {
-                        engine: 'tesseract-offline',
-                        lang_used: tessLang,
-                        skipped_pages: skippedPages,
-                        processed_pages: pagesToOcr,
-                        words_inserted: ocrWords.length,
-                    };
-
-                    if (ocrWords.length > 0) {
-                        if (!pm || typeof pm.createSearchablePDF !== 'function') {
-                            throw new Error('PythonManager.createSearchablePDF no disponible');
-                        }
-                        report(88, 'Incorporando texto reconocido al PDF...');
-                        outBuffer = await pm.createSearchablePDF(beforeBuffer, ocrWords);
-                    } else {
-                        outBuffer = beforeBuffer;
-                    }
-                }
-            }
-
-            const wordsInserted = Number(stats.words_inserted || 0);
-            const skippedCount = (stats.skipped_pages || []).length;
-            if (wordsInserted === 0) {
-                if (skippedCount > 0) {
-                    this.showToast?.('ℹ️ Las páginas seleccionadas ya contienen texto');
-                } else {
-                    this.showToast?.('⚠️ No se detectó texto para insertar');
-                }
-                return { ok: true, modified: false, engine: usedEngine, stats };
-            }
-
-            // 3. Validar con PDF.js antes de publicar y reutilizar el pdfDoc cargado
-            report(93, 'Verificando PDF resultante...');
-            let validatedDoc = null;
-            let loadingTask = null;
-            if (typeof pdfjsLib !== 'undefined' && typeof pdfjsLib.getDocument === 'function') {
-                loadingTask = pdfjsLib.getDocument({
-                    data: outBuffer.slice(0),
-                    password: src.password,
-                    stopAtErrors: true,
-                    isEvalSupported: false,
+        // 1. Camino primario: Windows OCR nativo vía _proxy.py
+        const proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
+        if (proto !== 'file:' && typeof fetch === 'function') {
+            report(15, `Analizando ${targetIndices.length} página(s)...`);
+            try {
+                const resp = await fetch('/api/pdf/ocr', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pdfBase64: this._arrayBufferToBase64(beforeBuffer),
+                        pageIndices: targetIndices,
+                        lang,
+                        dpi,
+                        skipDigital: !!skipDigital,
+                    }),
                 });
-                try {
-                    validatedDoc = await loadingTask.promise;
-                    report(95, 'Verificando página...');
-                    const checkIdx = (stats.processed_pages && stats.processed_pages[0] !== undefined)
-                        ? stats.processed_pages[0]
-                        : curPage.pageIndex;
-                    const checkedPage = await validatedDoc.getPage(checkIdx + 1);
-                    report(96, 'Verificando contenido de la página...');
-                    await checkedPage.getOperatorList();
-                    report(97, 'Verificando texto reconocido...');
-                    await checkedPage.getTextContent();
-                } catch (verifyErr) {
-                    try { await loadingTask.destroy(); } catch (_) {}
-                    throw verifyErr;
+                if (resp && resp.status === 422) {
+                    const payload = await resp.json().catch(() => ({}));
+                    if (payload.error === 'PDF_HAS_SIGNATURE') {
+                        this.toggleLoader?.(false);
+                        this.showToast?.('⚠️ No se puede aplicar OCR: el PDF contiene una firma digital que se invalidaría.');
+                        return { ok: false, error: 'PDF_HAS_SIGNATURE' };
+                    }
+                    if (payload.error === 'PDF_IS_ENCRYPTED') {
+                        this.toggleLoader?.(false);
+                        this.showToast?.('⚠️ No se puede aplicar OCR: el PDF está protegido con contraseña.');
+                        return { ok: false, error: 'PDF_IS_ENCRYPTED' };
+                    }
                 }
+                if (resp && resp.ok) {
+                    const payload = await resp.json();
+                    if (payload && payload.ok && payload.pdfBase64) {
+                        outBuffer = this._base64ToArrayBuffer(payload.pdfBase64);
+                        stats = payload.stats || stats;
+                        usedEngine = (stats.engine || 'windows-ocr');
+                    }
+                }
+            } catch (_) {
+                // Fallback transparente a Tesseract.js offline
             }
-
-            if (src.buffer !== sourceAtStart || doc.sources[curPage.sourceId] !== src) {
-                if (loadingTask) try { await loadingTask.destroy(); } catch (_) {}
-                throw new Error('El documento cambió durante el proceso OCR');
-            }
-
-            this.releasePdfSource?.(src);
-            src.buffer = outBuffer;
-            src.doc = validatedDoc || null;
-            if (loadingTask) src._pdfLoadingTask = loadingTask;
-
-            (doc.pages || []).filter(p => p.sourceId === curPage.sourceId).forEach(p => {
-                this.releasePageThumbnail?.(p);
-                delete p._bgBitmap;
-            });
-            if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-                document.querySelectorAll('.bg-page-canvas').forEach(canvas => {
-                    const wrapper = canvas.closest?.('.page-wrapper');
-                    const ownerPanel = wrapper?.id?.startsWith('page-wrapper-secondary-') ? 'secondary' : 'primary';
-                    const ownerDocId = this.splitView?.[ownerPanel]?.docId || this.activeDocId;
-                    const ownerDoc = this.docs?.find?.(d => d.id === ownerDocId) || doc;
-                    const targetPage = ownerDoc?.pages?.[Number(wrapper?.dataset?.index)];
-                    if (ownerDoc !== doc || (targetPage && targetPage.sourceId !== curPage.sourceId)) return;
-                    canvas._renderedSessionToken = null;
-                    canvas._pendingSessionToken = null;
-                    canvas._renderRequestToken = null;
-                    try { canvas._activeRenderTask?.cancel(); } catch (_) {}
-                    canvas._activeRenderTask = null;
-                    canvas._renderPromise = null;
-                    canvas._pdfPage = null;
-                    canvas._pdfViewport = null;
-                });
-            }
-
-            this.saveState?.();
-            if (!doc._historyBuffers) doc._historyBuffers = {};
-            doc._historyBuffers[doc.historyIndex] = {
-                sourceId: curPage.sourceId,
-                beforeBuffer: beforeBuffer,
-                afterBuffer: outBuffer.slice(0),
-                buffer: beforeBuffer,
-            };
-            this.trimDocumentHistory?.(doc);
-
-            report(98, 'Actualizando vista del documento...');
-            await this.loadPage?.(doc.currentIndex);
-            report(99, 'Actualizando miniaturas...');
-            this.renderSidebar?.();
-            this.updateUndoRedoUI?.();
-
-            const engineLabel = usedEngine === 'windows-ocr' ? 'Windows OCR' : 'Tesseract offline';
-            const procCount = (stats.processed_pages || []).length || 1;
-            this.showToast?.(`✅ OCR aplicado (${procCount} pág., ${wordsInserted} palabras · ${engineLabel})`, 5000);
-            if (returnToEdit) {
-                this.activateRealTextEditor?.();
-            }
-            return { ok: true, modified: true, engine: usedEngine, stats };
-        } finally {
-            this.toggleLoader?.(false);
         }
+
+        // 2. Fallback automático: Tesseract.js offline (libs/ocr-offline) + PyMuPDF
+        if (!outBuffer) {
+            const tessLang = this._mapTessLang(lang);
+            const pm = (typeof window !== 'undefined' && window.PythonManager) || (typeof PythonManager !== 'undefined' ? PythonManager : null);
+            const pagesToOcr = [];
+            const skippedPages = [];
+            const masks = new Map();
+
+            report(10, 'Revisando páginas...');
+            for (const pIdx of targetIndices) {
+                let isDigital = false;
+                if (skipDigital && pm && typeof pm.extractPageText === 'function') {
+                    try {
+                        const txt = await pm.extractPageText(beforeBuffer, pIdx);
+                        const words = (txt || '').split(/\s+/).filter(w => w.length >= 3);
+                        isDigital = words.length >= 3;
+                        if (words.length && typeof pdfjsLib !== 'undefined' && pdfjsLib.OPS) {
+                            if (!src.doc) src.doc = await pdfjsLib.getDocument({ data: beforeBuffer.slice(0), password: src.password }).promise;
+                            const page = await src.doc.getPage(pIdx + 1);
+                            const ops = await page.getOperatorList();
+                            const images = ['paintImageXObject', 'paintInlineImageXObject', 'paintImageMaskXObject'].map(k => pdfjsLib.OPS[k]);
+                            if (ops.fnArray.some(op => images.includes(op)) || !isDigital) {
+                                const vp = page.getViewport({ scale: 1 });
+                                const text = await page.getTextContent();
+                                const rects = text.items.filter(t => t.str?.trim()).map(t => {
+                                    const [x, y] = vp.convertToViewportPoint(t.transform[4], t.transform[5]);
+                                    return [x, y - t.height, t.width, t.height * 1.2];
+                                });
+                                if (rects.length) {
+                                    masks.set(pIdx, rects);
+                                    isDigital = false;
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+                if (isDigital) skippedPages.push(pIdx);
+                else pagesToOcr.push(pIdx);
+            }
+
+            if (pagesToOcr.length === 0) {
+                stats = { engine: 'tesseract-offline', skipped_pages: skippedPages, processed_pages: [], words_inserted: 0 };
+                outBuffer = beforeBuffer;
+            } else {
+                const worker = await this._getOCRWorkerForLang(tessLang, 3);
+                const scale = 3.0;
+                const ocrWords = [];
+                for (let idx = 0; idx < pagesToOcr.length; idx++) {
+                    const pIdx = pagesToOcr[idx];
+                    const pctBase = 20 + Math.round((idx / pagesToOcr.length) * 60);
+                    report(pctBase, `Reconociendo texto en página ${pIdx + 1} (${idx + 1}/${pagesToOcr.length})...`);
+                    const matchingPage = doc.pages.find(p => p.sourceId === curPage.sourceId && p.pageIndex === pIdx) || {
+                        sourceId: curPage.sourceId,
+                        pageIndex: pIdx,
+                        rotation: 0,
+                    };
+                    if (this.getDoc() !== doc) throw new Error('La pestaña cambió durante el OCR');
+                    const cvs = await this.renderPageToCanvas(matchingPage, scale);
+                    if (masks.has(pIdx)) {
+                        const ctx = cvs.getContext('2d');
+                        ctx.fillStyle = '#fff';
+                        for (const rect of masks.get(pIdx)) ctx.fillRect(...rect.map(n => n * scale));
+                    }
+                    const imageData = cvs.toDataURL('image/png');
+                    const ret = await worker.recognize(imageData);
+                    const words = (ret && ret.data && ret.data.words) || [];
+                    for (const w of words) {
+                        const text = (w.text || '').trim();
+                        if (!text || !w.bbox) continue;
+                        ocrWords.push({
+                            text,
+                            bbox: [w.bbox.x0 / scale, w.bbox.y0 / scale, w.bbox.x1 / scale, w.bbox.y1 / scale],
+                            page: pIdx,
+                            fontsize: Math.max(4, ((w.bbox.y1 - w.bbox.y0) / scale) * 0.85),
+                        });
+                    }
+                }
+
+                stats = {
+                    engine: 'tesseract-offline',
+                    lang_used: tessLang,
+                    skipped_pages: skippedPages,
+                    processed_pages: pagesToOcr,
+                    words_inserted: ocrWords.length,
+                };
+
+                if (ocrWords.length > 0) {
+                    if (!pm || typeof pm.createSearchablePDF !== 'function') {
+                        throw new Error('PythonManager.createSearchablePDF no disponible');
+                    }
+                    report(88, 'Incorporando texto reconocido al PDF...');
+                    outBuffer = await pm.createSearchablePDF(beforeBuffer, ocrWords);
+                } else {
+                    outBuffer = beforeBuffer;
+                }
+            }
+        }
+        if (!Number(stats.words_inserted)) return { ok: true, modified: false, engine: usedEngine, stats };
+        report(93, 'Verificando PDF resultante...');
+        let validatedDoc = null;
+        let loadingTask = null;
+        if (typeof pdfjsLib !== 'undefined' && typeof pdfjsLib.getDocument === 'function') {
+            loadingTask = pdfjsLib.getDocument({
+                data: outBuffer.slice(0),
+                password: src.password,
+                stopAtErrors: true,
+                isEvalSupported: false,
+            });
+            try {
+                validatedDoc = await loadingTask.promise;
+                report(95, 'Verificando página...');
+                if (src.doc?.numPages && validatedDoc.numPages !== src.doc.numPages) throw new Error('OCR_PAGE_COUNT');
+                for (const index of stats.processed_pages?.length ? stats.processed_pages : targetIndices) {
+                    const page = await validatedDoc.getPage(index + 1);
+                    await page.getOperatorList();
+                    await page.getTextContent();
+                }
+            } catch (verifyErr) {
+                try { await loadingTask.destroy(); } catch (_) {}
+                throw verifyErr;
+            }
+        }
+        return { ok: true, modified: true, engine: usedEngine, stats, src, curPage, sourceAtStart, beforeBuffer, outBuffer, validatedDoc, loadingTask };
     },
 });

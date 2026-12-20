@@ -1,0 +1,69 @@
+#updates-tab[hidden], #update-notice[hidden], #pref-updates [hidden] { display: none; }
+#updates-tab.has-update::after {
+    content: "";
+    margin-left: auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #5eead4;
+}
+#pref-updates .update-card, #update-notice {
+    font-size: 13px;
+    line-height: 1.5;
+    padding: 16px;
+    border: 1px solid rgb(148 163 184 / 24%);
+    border-radius: 16px;
+    background: rgb(148 163 184 / 7%);
+    color: #f1f5f9;
+}
+#pref-updates label { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+#update-auto { width: 16px; height: 16px; flex: none; accent-color: #0d9488; }
+.update-card p, #update-notice p, #update-history, #update-checked {
+    margin: 6px 0 8px;
+    color: #cbd5e1;
+    font-size: 12px;
+}
+#update-details { margin-top: 8px; }
+#update-details summary { cursor: pointer; color: #99f6e4; }
+#update-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+#update-progress { accent-color: #2dd4bf; width: 100%; height: 8px; }
+#update-history > div, .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+}
+#update-history > div { justify-content: space-between; font-variant-numeric: tabular-nums; }
+.update-error { color: #fda4af; }
+#update-notice {
+    position: fixed;
+    z-index: 9500;
+    right: 20px;
+    bottom: 42px;
+    background: #172235;
+    width: min(385px, calc(100vw - 40px));
+    box-sizing: border-box;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 22%);
+}
+#update-notice strong { font-size: 14px; }
+#modal-overlay[style*="flex"] ~ #update-notice,
+body:has(#alioth-legal-welcome, #alioth-api-keys-welcome) #update-notice { display: none; }
+#pref-updates button, #update-notice button {
+    appearance: none;
+    background: rgb(148 163 184 / 14%);
+    border: 1px solid rgb(148 163 184 / 20%);
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    cursor: pointer;
+}
+#pref-updates button.update-primary, #update-notice button.update-primary {
+    background: #99f6e4;
+    color: #134e4a;
+    font-weight: 650;
+}
+#pref-updates button:hover:enabled, #update-notice button:hover { box-shadow: inset 0 0 0 1px #5eead4; }
+#pref-updates button:disabled { opacity: .5; cursor: default; }
