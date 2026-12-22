@@ -101,6 +101,40 @@
                 return this._initPromise;
             },
 
+            async renderPageFallback(source, number, rotation, width, height) {
+                if (!this.isLoaded) await this.init();
+                const py = this.pyodide;
+                const scope = py.runPython('dict()');
+                let png;
+                try {
+                    scope.set('data', new Uint8Array(source.buffer));
+                    scope.set('password', source.password || '');
+                    scope.set('number', number);
+                    scope.set('rotation', rotation);
+                    scope.set('width', width);
+                    scope.set('height', height);
+                    png = py.runPython(`
+import pymupdf as fitz
+fitz.TOOLS.reset_mupdf_warnings()
+with fitz.open(stream=bytes(data.to_py()), filetype='pdf') as doc:
+    if doc.needs_pass and not doc.authenticate(password):
+        raise ValueError('PDF protegido')
+    page = doc[number - 1]
+    angle = (rotation - page.rotation) % 360
+    rect = page.rect * fitz.Matrix(angle)
+    scale = min(width / rect.width, height / rect.height, (8388608 / rect.get_area()) ** 0.5)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale).prerotate(angle), alpha=False, annots=True)
+    image = pix.tobytes('png')
+incomplete = bool(fitz.TOOLS.mupdf_warnings())
+image
+`, { globals: scope });
+                    return { png: new Blob([png.toJs()], { type: 'image/png' }), incomplete: scope.get('incomplete') };
+                } finally {
+                    png?.destroy();
+                    scope.destroy();
+                }
+            },
+
             // High-level wrapper for running Python scripts with JS data
             run: async function (code, globals = {}) {
                 if (!this.isLoaded) await this.init();

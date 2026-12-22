@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.72';
+const ALIOTH_VERSION = '3.2.73';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.73',
+        date: '2026-12-22',
+        items: [{ type: 'fix', text: 'Corrección de fondos rosas y rayados ausentes. Mayor nitidez en pantallas de alta resolución y recuperación local de páginas con errores de visualización.' }]
+    },
     {
         version: '3.2.72',
         date: '2026-12-20',

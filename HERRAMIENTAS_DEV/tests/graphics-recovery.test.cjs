@@ -12,10 +12,10 @@ function fixture() {
         rotate: 0,
         async getOperatorList() { return { fnArray: [], argsArray: [] }; },
         getViewport({ scale }) { return { width: 100 * scale, height: 120 * scale }; },
-        render() {
+        render({ transform }) {
             let resolve, reject;
             const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-            const task = { promise, resolve, reject, cancel() { reject({ name: 'RenderingCancelledException' }); } };
+            const task = { promise, resolve, reject, transform, cancel() { reject({ name: 'RenderingCancelledException' }); } };
             tasks.push(task);
             return task;
         }
@@ -26,18 +26,21 @@ function fixture() {
         querySelector() { return this.canvas; }, canvas: { getContext() { return ctx; } }
     }));
     const context = {
-        pdfjsLib: { OPS: { dependency: 1 } },
-        console: { warn() {} },
+        pdfjsLib: { OPS: { dependency: 1 }, AnnotationMode: { ENABLE_FORMS: 2 } },
+        console: { warn() {}, error() {} },
         setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {},
         ImageBitmap: class {},
         async createImageBitmap() { const bitmap = { width: 100, height: 120, close() { this.closed = true; } }; bitmaps.push(bitmap); return bitmap; },
         window: { app: {}, chrome: { webview: { addEventListener(name, fn) { listeners[name] = fn; } } } },
-        document: { addEventListener(name, fn) { listeners[name] = fn; }, querySelectorAll() { return []; } }
+        document: {
+            addEventListener(name, fn) { listeners[name] = fn; }, querySelectorAll() { return []; },
+            getElementById() { return null; }, createElement() { return { getContext() { return ctx; } }; }
+        }
     };
     vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../../js/app.render.js'), 'utf8'), context);
     const app = context.window.app;
     Object.assign(app, { docs: [doc], getDoc() { return doc; } });
-    return { app, doc, elements, tasks, bitmaps, listeners, timers };
+    return { app, doc, elements, tasks, bitmaps, listeners, timers, window: context.window };
 }
 
 test('always CPU, no getOperatorList', async () => {
@@ -55,6 +58,47 @@ test('always CPU, no getOperatorList', async () => {
     assert.equal(settings.alpha, false);
     assert.equal(settings.willReadFrequently, true);
     assert.equal(result, settings);
+});
+
+test('el motor local solo recupera páginas incompletas o con error', async () => {
+    const { app, window, bitmaps } = fixture();
+    const calls = [], draws = [];
+    window.PythonManager = { async renderPageFallback(...args) { calls.push(args); return { png: {} }; } };
+    const canvas = { width: 300, height: 400 };
+    const params = { canvasContext: { canvas, drawImage(...args) { draws.push(args); } }, viewport: { rotation: 90 } };
+    const source = { buffer: new ArrayBuffer(5) };
+    const page = { pageNumber: 3, objs: {}, render: () => ({ promise: Promise.resolve() }) };
+    await app._renderPdfTask(page, params, source).promise;
+    assert.equal(calls.length, 0);
+    page.objs.aliothIncomplete = true;
+    await app._renderPdfTask(page, params, source).promise;
+    assert.deepEqual(calls[0], [source, 3, 90, 300, 400]);
+    assert.deepEqual(draws[0], [bitmaps[0], 0, 0, 300, 400]);
+    assert.equal(bitmaps[0].closed, true);
+    page.render = () => { throw new Error('bad image'); };
+    await app._renderPdfTask(page, params, source).promise;
+    assert.equal(draws.length, 2);
+});
+
+test('la recuperación respeta las capas y descarta resultados cancelados', async () => {
+    const { app, window } = fixture();
+    let finish, warnings = 0, draws = 0;
+    app.showToast = () => warnings++;
+    window.PythonManager = { renderPageFallback: () => new Promise(resolve => { finish = resolve; }) };
+    const page = { pageNumber: 1, objs: { aliothIncomplete: true }, render: () => ({ promise: Promise.resolve() }) };
+    const params = { canvasContext: { canvas: { width: 10, height: 20 }, drawImage() { draws++; } },
+        viewport: { rotation: 0 }, optionalContentConfigPromise: Promise.resolve({ hasInitialVisibility: false }) };
+    await app._renderPdfTask(page, params, {}).promise;
+    assert.equal(warnings, 1);
+    assert.equal(finish, undefined);
+    delete params.optionalContentConfigPromise;
+    const task = app._renderPdfTask(page, params, {});
+    await tick();
+    task.cancel();
+    finish({ png: {} });
+    await assert.rejects(task.promise, { name: 'RenderingCancelledException' });
+    assert.equal(draws, 0);
+    assert.equal(warnings, 1);
 });
 
 test('queue waits for PDF completion and never exceeds three active thumbnails', async () => {
@@ -108,24 +152,33 @@ test('native GPU exit and restored canvas both schedule recovery', () => {
 });
 
 test('single-page viewer preserves its previous pixels on errors or obsolete requests', async () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../js/app.render.js'), 'utf8');
-    const start = source.indexOf('                const renderTask = page.render(renderParams);');
-    const end = source.indexOf('                cvs._translationViewport', start);
-    const render = vm.runInNewContext('(async function () {' + source.slice(start, end) + '})', {
-        page: { render() { return { promise: Promise.reject(new Error('device lost')) }; } },
-        renderParams: {}, renderTaskKey: 'task', console: { error() {} },
-        isCurrentPage() { return true; }, offCtx: {}, vp: { width: 200, height: 300 },
-        cvs: { set width(value) { throw new Error('Failed render published'); } }
+    const { app, doc, tasks, window } = fixture();
+    window.devicePixelRatio = 1.5;
+    const mainView = { querySelector() { return null; } };
+    const canvasContainer = { style: {}, parentElement: mainView, querySelectorAll() { return []; } };
+    const canvas = { width: 88, style: {}, getContext() { return { drawImage() {} }; } };
+    const drawingLayer = {};
+    Object.assign(app, {
+        splitView: { activePanel: 'primary', primary: { docId: doc.id, scale: 1 } },
+        getPanelElements() { return { canvas, mainView, canvasContainer, drawingLayer }; },
+        setPageCount() {}, renderAnnotationLayer() {}, renderTextLayer() {}, renderOverlays() {}, redrawDrawings() {}
     });
-    const state = {};
-    await render.call(state);
-    assert.equal(state.task, null);
-    const obsolete = vm.runInNewContext('(async function () {' + source.slice(start, end) + '})', {
-        page: { render() { return { promise: Promise.resolve() }; } },
-        renderParams: {}, renderTaskKey: 'task', isCurrentPage() { return false; },
-        cvs: { set width(value) { throw new Error('Obsolete render published'); } }
-    });
-    await obsolete.call({});
+    for (const mode of ['failed', 'obsolete', 'success']) {
+        const pending = app.loadPage(0);
+        await tick();
+        const task = tasks.shift();
+        assert.deepEqual([...task.transform], [1.5, 0, 0, 1.5, 0, 0]);
+        if (mode === 'obsolete') canvasContainer._pageRenderToken = null;
+        if (mode === 'failed') task.reject(new Error('device lost'));
+        else task.resolve();
+        await pending;
+        assert.equal(app.renderTask_primary, null);
+        assert.equal(canvas.width, mode === 'success' ? 150 : 88);
+    }
+    assert.equal(canvas.height, 180);
+    assert.equal(canvasContainer.style.width, '100px');
+    assert.equal(drawingLayer.height, 120);
+    assert.equal(canvas._translationViewport.viewport.width, 100);
 });
 
 test('recovery redraws both panels while preserving their state and scroll', async () => {

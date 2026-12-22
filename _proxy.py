@@ -3485,6 +3485,25 @@ class AliothHandler(http.server.BaseHTTPRequestHandler):
         with open(target, 'rb') as f:
             content = f.read()
 
+        if path == 'libs/pdf.js':
+            # PDF.js 3.11.174 puede terminar el render aunque falte un recurso.
+            # Marcar solo la página que intenta dibujarlo, incluso si es compartido.
+            lookup = b'return data.startsWith("g_") ? this.commonObjs.get(data) : this.objs.get(data);'
+            content = content.replace(lookup, b'const resource = ' + lookup.removeprefix(b'return ') +
+                                      b' if (resource == null || resource[0] === "Dummy") this.objs.aliothIncomplete = true;'
+                                      b' return resource;', 1)
+            font = b'const fontObj = this.commonObjs.get(fontRefName);'
+            content = content.replace(font, font + b' if (typeof fontObj === "string") this.objs.aliothIncomplete = true;', 1)
+
+        if path == 'libs/pdf.worker.js':
+            # Extender el worker de PDF.js 3.11.174 sin alterar la dependencia verificada.
+            marker = b'case ShadingType.AXIAL:'
+            if content.count(marker) == 1 and b'case ShadingType.FUNCTION_BASED:' not in content:
+                with open(os.path.join(bundle_dir, 'js', 'pdfjs-function-shading.js'), 'rb') as extension:
+                    handler = (b'case ShadingType.FUNCTION_BASED: return (' + extension.read() +
+                               b'\n)(dict, xref, res, pdfFunctionFactory, localColorSpaceCache);\n')
+                content = content.replace(marker, handler + marker, 1)
+
         # Las claves nunca se exponen al navegador.
         if target.lower().endswith('.html') and b'__GROQ_KEYS_INJECTED__' in content:
             content = content.replace(b'__GROQ_KEYS_INJECTED__', b'[]')

@@ -694,8 +694,8 @@ Object.assign(app, {
                 // Dimensiones del canvas actual
                 const cvs = this.getPanelElements(this.splitView.activePanel)?.canvas;
                 if (cvs && cvs.width && cvs.height) {
-                    const wPt = cvs.width / scale;
-                    const hPt = cvs.height / scale;
+                    const wPt = (cvs.clientWidth || cvs.width) / scale;
+                    const hPt = (cvs.clientHeight || cvs.height) / scale;
                     const wMm = wPt / mmToPt, hMm = hPt / mmToPt;
                     const wU = (wMm / mmPerUnit).toFixed(1), hU = (hMm / mmPerUnit).toFixed(1);
                     // Tamaño de página conocido
@@ -7260,7 +7260,7 @@ Object.assign(app, {
                 const ctx = temp.getContext('2d');
                 ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, temp.width, temp.height);
                 ctx.drawImage(cvs, 0, 0);
-                ctx.drawImage(drawing, 0, 0);
+                ctx.drawImage(drawing, 0, 0, temp.width, temp.height);
                 temp.toBlob(function (blob) { saveAs(blob, "captura_pagina.png"); });
                 this.showToast("Captura descargada");
             },
@@ -7332,7 +7332,7 @@ Object.assign(app, {
                         temp.width  = rect.w;
                         temp.height = rect.h;
                         const ctx = temp.getContext('2d');
-                        ctx.drawImage(cvs, rect.x, rect.y, rect.w, rect.h, 0, 0, rect.w, rect.h);
+                        ctx.drawImage(cvs, -rect.x, -rect.y, cvs.clientWidth || cvs.width, cvs.clientHeight || cvs.height);
 
                         // 2. Apply blur or pixelate
                         if (pixelate) {
@@ -7481,7 +7481,7 @@ Object.assign(app, {
                         const ctx = temp.getContext('2d');
                         ctx.fillStyle = '#ffffff';
                         ctx.fillRect(0, 0, finalW, finalH);
-                        ctx.drawImage(cvs, -finalX, -finalY);
+                        ctx.drawImage(cvs, -finalX, -finalY, cvs.clientWidth || cvs.width, cvs.clientHeight || cvs.height);
                         ctx.drawImage(drawing, -finalX, -finalY);
                         self.showCaptureActionMenu(temp, e.clientX, e.clientY);
                     } catch (err) {

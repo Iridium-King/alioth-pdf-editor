@@ -10,6 +10,78 @@ Object.assign(app, {
             getPdfCanvasContext: async function (page, canvas) {
                 return canvas.getContext('2d', { alpha: false, willReadFrequently: true });
             },
+            _renderPdfTask: function (page, params, source) {
+                const ctx = params.canvasContext;
+                const cancelled = () => Object.assign(new Error('Render cancelado'), { name: 'RenderingCancelledException' });
+                let task, stopped = false;
+                const check = () => {
+                    if (stopped || page.destroyed || ctx.isContextLost?.()) throw cancelled();
+                };
+                const warn = () => {
+                    if (page._aliothRenderWarning) return;
+                    page._aliothRenderWarning = true;
+                    this.showToast?.('La página ' + page.pageNumber + ' podría mostrarse incompleta. Revisa el original.', 6500, 'warning');
+                };
+                const promise = (async () => {
+                    let failure;
+                    try {
+                        task = page.render(params);
+                        await task.promise;
+                        if (!page.objs?.aliothIncomplete) return;
+                    } catch (error) {
+                        if (error.name === 'RenderingCancelledException' || !page.pageNumber) throw error;
+                        failure = error;
+                    } finally {
+                        task = null;
+                    }
+                    check();
+                    const canvas = ctx.canvas;
+                    const { width, height } = canvas;
+                    let bitmap;
+                    try {
+                        const layers = await params.optionalContentConfigPromise;
+                        check();
+                        if (layers?.hasInitialVisibility === false) throw new Error('Visibilidad de capas personalizada');
+                        const { png, incomplete } = await window.PythonManager.renderPageFallback(
+                            source, page.pageNumber, params.viewport.rotation, width, height);
+                        check();
+                        bitmap = await createImageBitmap(png);
+                        check();
+                        if (failure) canvas.width = width;
+                        ctx.drawImage(bitmap, 0, 0, width, height);
+                        if (incomplete) warn();
+                        else page._aliothRenderWarning = false;
+                    } catch (error) {
+                        check();
+                        warn();
+                        if (failure) throw failure;
+                        console.warn('No se pudo recuperar la página', page.pageNumber, error.name);
+                    } finally {
+                        bitmap?.close?.();
+                    }
+                })();
+                return { promise, cancel() { stopped = true; task?.cancel(); } };
+            },
+            _sizePdfCanvas: function (canvas, { width, height }) {
+                // Limitar el sobremuestreo sin reducir el zoom solicitado.
+                const ratio = Math.max(1, Math.min(window.devicePixelRatio || 1, 2,
+                    Math.sqrt(4194304 / (width * height)), 8192 / Math.max(width, height)));
+                canvas.width = Math.max(1, Math.round(width * ratio));
+                canvas.height = Math.max(1, Math.round(height * ratio));
+                return [canvas.width / width, 0, 0, canvas.height / height, 0, 0];
+            },
+            _showPageCanvas: function (elements, source, viewport, page) {
+                const { canvas, canvasContainer, drawingLayer } = elements;
+                const { width, height } = viewport || source;
+                canvas.width = source.width;
+                canvas.height = source.height;
+                canvas.style.width = canvas.style.height = '100%';
+                canvas._translationViewport = viewport ? { page, viewport } : null;
+                canvas.getContext('2d', { alpha: false }).drawImage(source, 0, 0);
+                if (drawingLayer) { drawingLayer.width = width; drawingLayer.height = height; }
+                canvasContainer.style.width = width + 'px';
+                canvasContainer.style.height = height + 'px';
+            },
             scheduleGraphicsRecovery: function () {
                 clearTimeout(this._graphicsRecoveryTimer);
                 this._graphicsRecoveryTimer = setTimeout(() => {
@@ -1419,12 +1491,9 @@ Object.assign(app, {
                 const cvs = elements.canvas;
                 if (!cvs) return;
 
-                const dlayer = elements.drawingLayer;
-
                 // Render to offscreen canvas to avoid blank flash during zoom/scroll
                 const offscreen = document.createElement('canvas');
-                offscreen.width = vp.width;
-                offscreen.height = vp.height;
+                const transform = this._sizePdfCanvas(offscreen, vp);
                 let offCtx;
                 try { offCtx = await this.getPdfCanvasContext(page, offscreen); }
                 catch (error) { if (isCurrentPage()) console.error('PDF render preparation failed:', error); return; }
@@ -1439,12 +1508,13 @@ Object.assign(app, {
                 const renderParams = {
                     canvasContext: offCtx,
                     viewport: vp,
+                    transform,
                     annotationMode: pdfjsLib.AnnotationMode.ENABLE_FORMS // ENABLE_FORMS renders forms but NOT comment icon annotations on canvas
                 };
                 if (src && src.optionalContentConfigPromise) {
                     renderParams.optionalContentConfigPromise = src.optionalContentConfigPromise;
                 }
-                const renderTask = page.render(renderParams);
+                const renderTask = this._renderPdfTask(page, renderParams, src);
                 this[renderTaskKey] = renderTask;
 
                 try {
@@ -1459,11 +1529,7 @@ Object.assign(app, {
                 if (!isCurrentPage() || offCtx.isContextLost?.()) return;
 
                 // Update visible canvas only after render completes — no blank flash
-                cvs.width = vp.width; cvs.height = vp.height;
-                cvs._translationViewport = { page: pData, viewport: vp };
-                if (dlayer) { dlayer.width = vp.width; dlayer.height = vp.height; }
-
-                c.style.width = vp.width + 'px'; c.style.height = vp.height + 'px';
+                this._showPageCanvas(elements, offscreen, vp, pData);
 
                 if (pData) {
                     pData.width = vp.width / scale;
@@ -1484,9 +1550,6 @@ Object.assign(app, {
                 if (pData.flipV) transformStr += "scaleY(-1) ";
                 c.style.transform = transformStr.trim() || "none";
                 c.style.transformOrigin = "center center"; // FIX: Flip desde el centro
-
-                const ctx = cvs.getContext('2d', { alpha: false });
-                ctx.drawImage(offscreen, 0, 0);
 
                 // Render PDF form annotations (interactive fields)
                 await this.renderAnnotationLayer(page, vp, elements, targetPanel, pData);
@@ -3354,6 +3417,7 @@ Object.assign(app, {
                 }
 
                 if (s && s.buffer) {
+                    if (cvs.style) cvs.style.width = this._thumbTargetHeight ? 'auto' : (this._thumbTargetWidth || 100) + 'px';
                     // Return cached bitmap immediately if valid
                     if (p._thumbCache instanceof ImageBitmap && p._thumbCacheObjects === p.objects.length) {
                         const ctx0 = cvs.getContext('2d', { alpha: false });
@@ -3382,6 +3446,7 @@ Object.assign(app, {
                         thumbScale = tW / actualWidth;
                     }
                     if (!thumbScale || isNaN(thumbScale) || thumbScale <= 0) return; // guard
+                    thumbScale *= Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
                     const vp = pg.getViewport({ scale: thumbScale, rotation: rot });
                     if (!vp.width || !vp.height || isNaN(vp.width)) return; // guard
                     cvs.width = vp.width; cvs.height = vp.height;
@@ -3392,7 +3457,7 @@ Object.assign(app, {
                     if (s && s.optionalContentConfigPromise) {
                         thumbRenderParams.optionalContentConfigPromise = s.optionalContentConfigPromise;
                     }
-                    const renderTask = pg.render(thumbRenderParams);
+                    const renderTask = this._renderPdfTask(pg, thumbRenderParams, s);
                     d._thumbTask = renderTask;
                     await renderTask.promise;
                     checkCurrent();
@@ -5897,8 +5962,9 @@ Object.assign(app, {
 
                         // Create canvas
                         const cvs = document.createElement('canvas');
-                        cvs.width = vp.width;
-                        cvs.height = vp.height;
+                        const transform = this._sizePdfCanvas(cvs, vp);
+                        cvs.style.width = vp.width + 'px';
+                        cvs.style.height = vp.height + 'px';
                         cvs.style.display = 'block';
 
                         // Page number label
@@ -5913,7 +5979,7 @@ Object.assign(app, {
 
                         // Render page
                         const ctx = await this.getPdfCanvasContext(page, cvs);
-                        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+                        await this._renderPdfTask(page, { canvasContext: ctx, viewport: vp, transform }, src).promise;
 
                         // Update info after each page
                         info.innerText = `Renderizando ${i + 1} de ${doc.pages.length}...`;
@@ -6405,15 +6471,7 @@ Object.assign(app, {
                     await this.renderBackgroundPage(doc, idx, bg, scale, wrapper, sessionToken);
                     if (!isCurrent() || bg._renderedSessionToken !== sessionToken || bg._renderedScale !== scale) return;
 
-                    const cvs = elements.canvas;
-                    cvs.width = bg.width;
-                    cvs.height = bg.height;
-                    cvs._translationViewport = bg._pdfViewport ? { page: p, viewport: bg._pdfViewport } : null;
-                    cvs.getContext('2d', { alpha: false }).drawImage(bg, 0, 0);
-                    const dlayer = elements.drawingLayer;
-                    if (dlayer) { dlayer.width = bg.width; dlayer.height = bg.height; }
-                    cContainer.style.width = bg.width + 'px';
-                    cContainer.style.height = bg.height + 'px';
+                    this._showPageCanvas(elements, bg, bg._pdfViewport, p);
                     cContainer.style.transform = `${p.flipH ? 'scaleX(-1) ' : ''}${p.flipV ? 'scaleY(-1)' : ''}`.trim() || 'none';
                     cContainer.style.transformOrigin = 'center center';
                     cContainer.style.filter = doc._isInverted ? 'invert(100%)' : '';
@@ -6486,19 +6544,19 @@ Object.assign(app, {
                             if (!isCurrent()) return;
                             const rot = (page.rotate + (p.rotation || 0)) % 360;
                             vp = page.getViewport({ scale, rotation: rot });
-                            buffer.width = vp.width;
-                            buffer.height = vp.height;
+                            const transform = this._sizePdfCanvas(buffer, vp);
                             const pdfContext = await this.getPdfCanvasContext(page, buffer);
                             if (!isCurrent()) return;
                             const taskParams = {
                                 canvasContext: pdfContext,
                                 viewport: vp,
+                                transform,
                                 annotationMode: pdfjsLib.AnnotationMode.ENABLE_FORMS
                             };
                             if (src && src.optionalContentConfigPromise) {
                                 taskParams.optionalContentConfigPromise = src.optionalContentConfigPromise;
                             }
-                            const task = page.render(taskParams);
+                            const task = this._renderPdfTask(page, taskParams, src);
                             canvas._activeRenderTask = task;
                             await task.promise;
                             if (buffer.getContext('2d', { alpha: false }).isContextLost?.()) {
@@ -6514,8 +6572,8 @@ Object.assign(app, {
                         canvas.style.height = '100%';
                         canvas.style.transform = `${p.flipH ? 'scaleX(-1) ' : ''}${p.flipV ? 'scaleY(-1)' : ''}`.trim() || 'none';
                         canvas.style.filter = doc._isInverted ? 'invert(100%)' : '';
-                        wrapper.style.width = canvas.width + 'px';
-                        wrapper.style.height = canvas.height + 'px';
+                        wrapper.style.width = (vp || canvas).width + 'px';
+                        wrapper.style.height = (vp || canvas).height + 'px';
                         if (vp) {
                             p.width = vp.width / scale;
                             p.height = vp.height / scale;
