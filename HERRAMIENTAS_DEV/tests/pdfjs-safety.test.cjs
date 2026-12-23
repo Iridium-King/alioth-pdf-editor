@@ -30,7 +30,9 @@ test('the viewer forces Mozilla’s safe configuration for all document input fo
   assert.ok(requests.every(request => request.isEvalSupported === false));
 
   const html = fs.readFileSync(path.join(root, 'BASE.html'), 'utf8');
-  assert.match(html, /src="libs\/pdf\.js"[^>]*><\/script>\s*<script src="js\/pdfjs-safety\.js(\?v=[^"]*)?"/);
+  assert.match(html, /src="libs\/pdf\.js\?v=[\d.]+"[^>]*><\/script>\s*<script src="js\/pdfjs-safety\.js(\?v=[^"]*)?"/);
+  const core = fs.readFileSync(path.join(root, 'js/app.core.js'), 'utf8');
+  assert.ok(core.includes("workerSrc = 'libs/pdf.worker.js?v=' + window.ALIOTH_VERSION"));
 });
 
 test('Canvas 2D guard forces willReadFrequently idempotently without altering non-2D contexts', () => {

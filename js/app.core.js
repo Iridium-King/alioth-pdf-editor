@@ -1590,7 +1590,7 @@ _result
              */
             init: async function () {
                 if (window.pdfjsLib) {
-                    pdfjsLib.GlobalWorkerOptions.workerSrc = 'libs/pdf.worker.js';
+                    pdfjsLib.GlobalWorkerOptions.workerSrc = 'libs/pdf.worker.js?v=' + window.ALIOTH_VERSION;
                     if (pdfjsLib.VerbosityLevel?.ERRORS !== undefined) {
                         pdfjsLib.verbosity = pdfjsLib.VerbosityLevel.ERRORS;
                     }

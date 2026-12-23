@@ -1,7 +1,12 @@
-const ALIOTH_VERSION = '3.2.73';
+const ALIOTH_VERSION = '3.2.74';
 window.ALIOTH_VERSION = ALIOTH_VERSION;
 
 const ALIOTH_CHANGELOG = [
+    {
+        version: '3.2.74',
+        date: '2026-12-23',
+        items: [{ type: 'fix', text: 'El visor y las miniaturas cargan los sombreados corregidos desde la primera apertura del PDF, sin recargar el editor.' }]
+    },
     {
         version: '3.2.73',
         date: '2026-12-22',

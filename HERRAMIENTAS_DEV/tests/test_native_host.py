@@ -54,6 +54,27 @@ class NativeHostTests(unittest.TestCase):
                     env = popen.call_args.kwargs.get('env', {})
                     self.assertEqual(env.get('ALIOTH_BUNDLED_UI') == '1', bundled)
 
+    def test_pdfjs_startup_uses_the_same_prepared_assets_as_reload(self):
+        host = (ROOT / 'native_host' / 'AliothPDFHost.cs').read_text(encoding='utf-8')
+        guard = host.split('ReadBundledAsset(string path', 1)[1].split('return null;', 1)[0]
+        handler = object.__new__(proxy.AliothHandler)
+        handler._check_origin = lambda: True
+        handler._send_raw = Mock()
+        for path, marker in [('/libs/pdf.js', b'this.objs.aliothIncomplete = true'),
+                             ('/libs/pdf.worker.js', b'case ShadingType.FUNCTION_BASED:')]:
+            with self.subTest(path=path):
+                self.assertIn(f'String.Equals(path, "{path}", StringComparison.OrdinalIgnoreCase)', guard)
+                handler.path = path + '?v=3.2.74'
+                handler.do_GET()
+                status, initial, _ = handler._send_raw.call_args.args
+                self.assertEqual(status, 200)
+                self.assertIn(marker, initial)
+                handler.path = path
+                handler.do_GET()
+                self.assertEqual(handler._send_raw.call_count, 2)
+                self.assertTrue(handler._send_raw.call_args.args[1] == initial)
+                handler._send_raw.reset_mock()
+
     def test_missing_host_keeps_the_existing_browser_fallback(self):
         with patch.object(native, 'host_executable', return_value=None), patch.object(native.subprocess, 'Popen') as launch:
             self.assertFalse(native.launch_native_host('http://127.0.0.1:8877/BASE.html', ROOT))
